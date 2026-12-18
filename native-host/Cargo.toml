@@ -1,0 +1,21 @@
+[package]
+name = "rtci-chrome-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Native Messaging & WebSocket bridge exposing rtci-host WebRTC to Chrome extensions"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1.12"
+futures-util = "0.3"
+getrandom = "0.2"
+rtci-host = { path = "../../rtci-host/crates/rtci-host" }
+rustls = { version = "0.23.49", default-features = false, features = ["logging", "std", "tls12", "aws_lc_rs"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.53", features = ["rt", "net", "time", "sync", "io-util", "macros", "signal"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webpki-roots = "1.0.2"

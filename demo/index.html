@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rtci Chrome Extension — 2-Peer WebRTC Loopback Demo</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --surface: #121821;
+      --surface-2: #18212e;
+      --border: #253142;
+      --text: #e6edf6;
+      --muted: #8b9bb0;
+      --accent: #10b981;
+      --accent-dim: rgba(16, 185, 129, 0.16);
+      --warn: #f59e0b;
+      --warn-dim: rgba(245, 158, 11, 0.16);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      padding: 24px;
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 20px; font-weight: 700; }
+    .banner {
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+    .banner.rtci {
+      background: var(--accent-dim);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: #34d399;
+    }
+    .banner.native {
+      background: var(--warn-dim);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fbbf24;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) {
+      border-color: #3b4c63;
+      background: #1f2b3c;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #031912;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #34d399;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card h2 {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    canvas, video {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #06090d;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      object-fit: contain;
+    }
+    .states {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .states strong { color: var(--text); }
+    pre {
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: #cbd5e1;
+      max-height: 240px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>rtci Chrome Extension — 2-Peer Loopback Demo</h1>
+    </div>
+    <div id="engineBanner" class="banner native">Checking window.__RTCI_CHROME_EXT__…</div>
+  </header>
+
+  <div class="controls">
+    <button id="startBtn" class="primary">Start 2-Peer Loopback</button>
+    <button id="sendTextBtn" disabled>Send UTF-8 DataChannel</button>
+    <button id="sendBinBtn" disabled>Send Binary DataChannel</button>
+    <button id="statsBtn" disabled>Refresh getStats()</button>
+    <button id="stopBtn" disabled>Close Peers</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Local Canvas Capture (pc1 → addTrack)</h2>
+      <canvas id="localCanvas" width="480" height="270"></canvas>
+      <div class="states">
+        <span>pc1: <strong id="pc1State">idle</strong></span>
+        <span>ICE: <strong id="pc1Ice">new</strong></span>
+        <span>DC: <strong id="dc1State">closed</strong></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Remote Received Track (pc2 ← ontrack)</h2>
+      <video id="remoteVideo" autoplay playsinline muted></video>
+      <div class="states">
+        <span>pc2: <strong id="pc2State">idle</strong></span>
+        <span>ICE: <strong id="pc2Ice">new</strong></span>
+        <span>DC: <strong id="dc2State">closed</strong></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Event &amp; DataChannel Log</h2>
+      <pre id="logOut"></pre>
+    </div>
+    <div class="card">
+      <h2>pc1.getStats() Readout</h2>
+      <pre id="statsOut">Start a loopback session to inspect stats.</pre>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const logOut = $("logOut");
+    const statsOut = $("statsOut");
+
+    let pc1 = null;
+    let pc2 = null;
+    let dc1 = null;
+    let dc2 = null;
+    let animId = null;
+    let statsTimer = null;
+    let msgCounter = 0;
+
+    function log(line) {
+      const ts = new Date().toISOString().slice(11, 23);
+      logOut.textContent += `[${ts}] ${line}\n`;
+      logOut.scrollTop = logOut.scrollHeight;
+    }
+
+    function updateEngineBanner() {
+      const ext = window.__RTCI_CHROME_EXT__;
+      const banner = $("engineBanner");
+      if (ext && ext.active) {
+        banner.className = "banner rtci";
+        banner.textContent = `Engine: native rtci v${ext.version} (${ext.bridgeMode || "bridge"})`;
+      } else {
+        banner.className = "banner native";
+        banner.textContent = "Engine: Chrome built-in WebRTC (enable rtci extension & reload)";
+      }
+    }
+
+    // Re-check briefly after load in case content-isolated activated on first visit.
+    updateEngineBanner();
+    setTimeout(updateEngineBanner, 300);
+
+    // Animated local canvas source for captureStream().
+    function startCanvasAnimation() {
+      const canvas = $("localCanvas");
+      const ctx = canvas.getContext("2d");
+      let frame = 0;
+
+      function draw() {
+        frame += 1;
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.fillStyle = "#081019";
+        ctx.fillRect(0, 0, w, h);
+
+        // Grid
+        ctx.strokeStyle = "#162638";
+        ctx.lineWidth = 1;
+        for (let x = 0; x < w; x += 30) {
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, h);
+          ctx.stroke();
+        }
+        for (let y = 0; y < h; y += 30) {
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(w, y);
+          ctx.stroke();
+        }
+
+        // Bouncing emerald orb
+        const t = performance.now() / 650;
+        const cx = w * 0.5 + Math.cos(t) * (w * 0.34);
+        const cy = h * 0.5 + Math.sin(t * 1.3) * (h * 0.3);
+        const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, 36);
+        grad.addColorStop(0, "#6ee7b7");
+        grad.addColorStop(0.6, "#10b981");
+        grad.addColorStop(1, "rgba(16, 185, 129, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 36, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#e6edf6";
+        ctx.font = "bold 16px ui-monospace, monospace";
+        ctx.fillText(`rtci loopback • frame ${frame}`, 14, 28);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "13px ui-monospace, monospace";
+        ctx.fillText(new Date().toISOString().slice(11, 23), 14, 50);
+
+        animId = requestAnimationFrame(draw);
+      }
+
+      if (!animId) draw();
+      return canvas.captureStream(30);
+    }
+
+    async function refreshStats() {
+      if (!pc1) return;
+      try {
+        const report = await pc1.getStats();
+        const rows = [];
+        report.forEach((stat) => {
+          rows.push(stat);
+        });
+        statsOut.textContent = JSON.stringify(rows, null, 2);
+      } catch (e) {
+        statsOut.textContent = `getStats() error: ${e}`;
+      }
+    }
+
+    async function startLoopback() {
+      stopLoopback();
+      updateEngineBanner();
+      log(`Starting loopback with RTCPeerConnection = ${RTCPeerConnection.name || "RTCPeerConnection"}`);
+
+      pc1 = new RTCPeerConnection({ iceServers: [] });
+      pc2 = new RTCPeerConnection({ iceServers: [] });
+
+      pc1.onconnectionstatechange = () => {
+        $("pc1State").textContent = pc1.connectionState;
+        log(`pc1.connectionState -> ${pc1.connectionState}`);
+      };
+      pc2.onconnectionstatechange = () => {
+        $("pc2State").textContent = pc2.connectionState;
+        log(`pc2.connectionState -> ${pc2.connectionState}`);
+      };
+      pc1.oniceconnectionstatechange = () => {
+        $("pc1Ice").textContent = pc1.iceConnectionState;
+      };
+      pc2.oniceconnectionstatechange = () => {
+        $("pc2Ice").textContent = pc2.iceConnectionState;
+      };
+
+      pc1.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          pc2.addIceCandidate(ev.candidate).catch((e) => log(`pc2.addIceCandidate err: ${e}`));
+        }
+      };
+      pc2.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          pc1.addIceCandidate(ev.candidate).catch((e) => log(`pc1.addIceCandidate err: ${e}`));
+        }
+      };
+
+      pc2.ontrack = (ev) => {
+        log(`pc2.ontrack kind=${ev.track?.kind} streams=${ev.streams?.length || 0}`);
+        const video = $("remoteVideo");
+        if (ev.streams && ev.streams[0]) {
+          video.srcObject = ev.streams[0];
+        } else if (ev.track) {
+          video.srcObject = new MediaStream([ev.track]);
+        }
+      };
+
+      // DataChannel setup
+      dc1 = pc1.createDataChannel("rtci-demo", { ordered: true });
+      dc1.onopen = () => {
+        $("dc1State").textContent = "open";
+        $("sendTextBtn").disabled = false;
+        $("sendBinBtn").disabled = false;
+        log("dc1 opened!");
+      };
+      dc1.onclose = () => {
+        $("dc1State").textContent = "closed";
+      };
+      dc1.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          const bytes = new Uint8Array(ev.data);
+          log(`dc1 received binary echo (${bytes.length} bytes): [${Array.from(bytes).join(", ")}]`);
+        } else {
+          log(`dc1 received text echo: ${ev.data}`);
+        }
+      };
+
+      pc2.ondatachannel = (ev) => {
+        dc2 = ev.channel;
+        $("dc2State").textContent = dc2.readyState;
+        log(`pc2.ondatachannel label="${dc2.label}"`);
+        dc2.onmessage = (msgEv) => {
+          if (msgEv.data instanceof ArrayBuffer) {
+            log(`dc2 got binary (${msgEv.data.byteLength} bytes) -> echoing`);
+            dc2.send(msgEv.data);
+          } else {
+            log(`dc2 got text: "${msgEv.data}" -> echoing`);
+            dc2.send(`echo: ${msgEv.data}`);
+          }
+        };
+        dc2.onclose = () => {
+          $("dc2State").textContent = "closed";
+        };
+      };
+
+      // Attach animated canvas track
+      const localStream = startCanvasAnimation();
+      for (const track of localStream.getTracks()) {
+        pc1.addTrack(track, localStream);
+      }
+
+      const offer = await pc1.createOffer();
+      await pc1.setLocalDescription(offer);
+      await pc2.setRemoteDescription(offer);
+
+      const answer = await pc2.createAnswer();
+      await pc2.setLocalDescription(answer);
+      await pc1.setRemoteDescription(answer);
+
+      $("statsBtn").disabled = false;
+      $("stopBtn").disabled = false;
+      statsTimer = setInterval(refreshStats, 2000);
+      setTimeout(refreshStats, 600);
+    }
+
+    function stopLoopback() {
+      if (statsTimer) {
+        clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      if (animId) {
+        cancelAnimationFrame(animId);
+        animId = null;
+      }
+      if (pc1) {
+        pc1.close();
+        pc1 = null;
+      }
+      if (pc2) {
+        pc2.close();
+        pc2 = null;
+      }
+      dc1 = null;
+      dc2 = null;
+      $("remoteVideo").srcObject = null;
+      $("pc1State").textContent = "closed";
+      $("pc2State").textContent = "closed";
+      $("dc1State").textContent = "closed";
+      $("dc2State").textContent = "closed";
+      $("sendTextBtn").disabled = true;
+      $("sendBinBtn").disabled = true;
+      $("statsBtn").disabled = true;
+      $("stopBtn").disabled = true;
+    }
+
+    $("startBtn").addEventListener("click", () => {
+      startLoopback().catch((e) => log(`Loopback error: ${e}`));
+    });
+    $("stopBtn").addEventListener("click", () => {
+      stopLoopback();
+      log("Closed both peers.");
+    });
+    $("sendTextBtn").addEventListener("click", () => {
+      if (!dc1 || dc1.readyState !== "open") return;
+      msgCounter += 1;
+      const text = `hello rtci #${msgCounter}`;
+      log(`dc1 sending text: "${text}"`);
+      dc1.send(text);
+    });
+    $("sendBinBtn").addEventListener("click", () => {
+      if (!dc1 || dc1.readyState !== "open") return;
+      msgCounter += 1;
+      const payload = new Uint8Array([0x52, 0x54, 0x43, 0x49, msgCounter & 0xff, 1, 2, 3]);
+      log(`dc1 sending binary (${payload.byteLength} bytes)`);
+      dc1.send(payload.buffer);
+    });
+    $("statsBtn").addEventListener("click", refreshStats);
+  </script>
+</body>
+</html>

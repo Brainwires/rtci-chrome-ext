@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rtci WebRTC Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="logo">RTCI</span>
+        <div>
+          <h1 class="title">rtci WebRTC Bridge</h1>
+          <p class="subtitle">Native Rust WebRTC Engine</p>
+        </div>
+      </div>
+      <span id="bridgePill" class="pill pill-muted">Checking…</span>
+    </header>
+
+    <section class="card">
+      <div class="row between">
+        <div class="meta">
+          <span class="label">Current Site</span>
+          <span id="currentOrigin" class="origin">—</span>
+        </div>
+        <label class="switch" title="Replace WebRTC with rtci on this site">
+          <input type="checkbox" id="siteToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <p class="hint">Replace <code>window.RTCPeerConnection</code> with native <code>rtci</code> on this origin.</p>
+
+      <div class="row between compact-top">
+        <span class="small-label">Enable globally on all sites</span>
+        <label class="switch switch-sm">
+          <input type="checkbox" id="globalToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <button id="reloadBtn" class="btn btn-primary full-width" type="button">
+        Reload tab to apply
+      </button>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <span class="label">Bridge Transport</span>
+        <div class="segmented" role="tablist">
+          <button id="modeNativeBtn" class="seg-btn active" type="button">Native Host</button>
+          <button id="modeDevBtn" class="seg-btn" type="button">Dev WS</button>
+        </div>
+      </div>
+
+      <div id="nativePanel" class="transport-panel">
+        <div class="row between compact-top">
+          <span id="nativeDetail" class="mono muted">dev.rtci.bridge</span>
+          <button id="reconnectBtn" class="btn btn-ghost" type="button">Reconnect</button>
+        </div>
+      </div>
+
+      <div id="devPanel" class="transport-panel hidden">
+        <div class="field">
+          <label for="devWsUrl">WebSocket URL</label>
+          <input id="devWsUrl" type="text" placeholder="ws://127.0.0.1:9477/ws" />
+        </div>
+        <div class="field">
+          <label for="devToken">Bearer Token</label>
+          <input id="devToken" type="text" placeholder="dev-token" />
+        </div>
+        <button id="saveDevBtn" class="btn btn-secondary full-width" type="button">
+          Save &amp; Test Dev Bridge
+        </button>
+      </div>
+
+      <p id="bridgeError" class="error-box hidden"></p>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <span class="label">Live rtci PeerConnections</span>
+        <div class="row gap-sm">
+          <span id="peerCount" class="count-badge">0</span>
+          <button id="refreshPeersBtn" class="btn btn-ghost" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="peersList" class="peers-list">
+        <div class="empty">No active rtci peers.</div>
+      </div>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
