@@ -295,7 +295,14 @@
         })
         .then((res) => {
           if (res && typeof res.bufferedAmount === "number") {
+            const prev = this.bufferedAmount;
             this.bufferedAmount = res.bufferedAmount;
+            if (
+              prev > this.bufferedAmountLowThreshold &&
+              this.bufferedAmount <= this.bufferedAmountLowThreshold
+            ) {
+              this.dispatchEvent(new Event("bufferedamountlow"));
+            }
           }
         })
         .catch(() => {});
@@ -386,9 +393,17 @@
       this.stopped = false;
       this.forceKeyFrame = true;
       this.frameCount = 0;
+      this.framesEncoded = 0;
+      this.firstEncodedAtMs = null;
       this.encoder = null;
       this.reader = null;
       this._start();
+    }
+
+    getEncodedFps() {
+      if (!this.framesEncoded || this.firstEncodedAtMs == null) return 0;
+      const elapsedSec = (performance.now() - this.firstEncodedAtMs) / 1000;
+      return elapsedSec > 0.05 ? this.framesEncoded / elapsedSec : 0;
     }
 
     requestKeyFrame() {
@@ -433,14 +448,22 @@
 
         let configuredWidth = 0;
         let configuredHeight = 0;
+        let baseChunkTsUs = null;
 
         this.encoder = new VideoEncoder({
           output: (chunk) => {
             if (this.stopped) return;
+            this.framesEncoded += 1;
+            if (this.firstEncodedAtMs == null) {
+              this.firstEncodedAtMs = performance.now();
+            }
             const bytes = new Uint8Array(chunk.byteLength);
             chunk.copyTo(bytes);
-            // Convert WebCodecs microseconds timestamp -> 90 kHz RTP clock.
-            const rtpTs = Math.floor(((chunk.timestamp || 0) * 90) / 1000) >>> 0;
+            // Convert WebCodecs microseconds timestamp -> strictly non-zero 90 kHz RTP clock.
+            const rawTs = typeof chunk.timestamp === "number" ? chunk.timestamp : 0;
+            if (baseChunkTsUs == null) baseChunkTsUs = rawTs;
+            const deltaUs = Math.max(0, rawTs - baseChunkTsUs);
+            const rtpTs = (90000 + Math.floor((deltaUs * 90) / 1000)) >>> 0;
             const packet = encodeMediaPacket(
               MEDIA_KIND_VIDEO,
               chunk.type === "key",
@@ -474,7 +497,11 @@
               this.forceKeyFrame = true;
             }
             if (this.encoder.encodeQueueSize < 4) {
-              const keyFrame = this.forceKeyFrame || this.frameCount % 60 === 0;
+              const keyFrame =
+                this.forceKeyFrame ||
+                this.frameCount === 10 ||
+                this.frameCount === 25 ||
+                this.frameCount % 60 === 0;
               this.forceKeyFrame = false;
               this.frameCount += 1;
               this.encoder.encode(frame, { keyFrame });
@@ -494,14 +521,18 @@
         const processor = new MediaStreamTrackProcessor({ track: this.track });
         this.reader = processor.readable.getReader();
         let configured = false;
+        let baseAudioTsUs = null;
 
         this.encoder = new AudioEncoder({
           output: (chunk) => {
             if (this.stopped) return;
             const bytes = new Uint8Array(chunk.byteLength);
             chunk.copyTo(bytes);
-            // Convert microseconds -> 48 kHz RTP clock.
-            const rtpTs = Math.floor(((chunk.timestamp || 0) * 48) / 1000) >>> 0;
+            // Convert microseconds -> strictly non-zero 48 kHz RTP clock.
+            const rawTs = typeof chunk.timestamp === "number" ? chunk.timestamp : 0;
+            if (baseAudioTsUs == null) baseAudioTsUs = rawTs;
+            const deltaUs = Math.max(0, rawTs - baseAudioTsUs);
+            const rtpTs = (48000 + Math.floor((deltaUs * 48) / 1000)) >>> 0;
             const packet = encodeMediaPacket(
               MEDIA_KIND_AUDIO,
               true,
@@ -546,10 +577,18 @@
       this.kind = kind;
       this.stopped = false;
       this.seenKeyFrame = false;
+      this.framesDecoded = 0;
+      this.firstDecodedAtMs = null;
       this.decoder = null;
       this.writer = null;
       this.track = this._createTrack(kind);
       this._initDecoder();
+    }
+
+    getDecodedFps() {
+      if (!this.framesDecoded || this.firstDecodedAtMs == null) return 0;
+      const elapsedSec = (performance.now() - this.firstDecodedAtMs) / 1000;
+      return elapsedSec > 0.05 ? this.framesDecoded / elapsedSec : 0;
     }
 
     _createTrack(kind) {
@@ -585,6 +624,10 @@
               if (this.stopped || !this.writer) {
                 frame.close();
                 return;
+              }
+              this.framesDecoded += 1;
+              if (this.firstDecodedAtMs == null) {
+                this.firstDecodedAtMs = performance.now();
               }
               this.writer.write(frame).catch(() => {
                 try {
@@ -1051,11 +1094,40 @@
         peerId: this._peerId,
       });
       const list = Array.isArray(res?.stats) ? res.stats : [];
+      const videoSenders = Array.from(this._senderPipelines.values()).filter(
+        (p) => p.track && p.track.kind === "video"
+      );
+      const videoReceivers = Array.from(this._receiverPipelines.values()).filter(
+        (p) => p.kind === "video"
+      );
+      let videoSenderIdx = 0;
+      let videoReceiverIdx = 0;
       for (const entry of list) {
         if (!entry || !entry.id) continue;
         const copy = { ...entry };
         if (typeof copy.timestamp === "number") {
           copy.timestamp = now + copy.timestamp;
+        }
+        if (copy.type === "outbound-rtp" && copy.kind === "video") {
+          const pipe = videoSenders[videoSenderIdx++];
+          if (pipe) {
+            if (!copy.framesEncoded && pipe.framesEncoded > 0) {
+              copy.framesEncoded = pipe.framesEncoded;
+            }
+            if (!copy.framesPerSecond && pipe.framesEncoded > 0) {
+              copy.framesPerSecond = Number(pipe.getEncodedFps().toFixed(2));
+            }
+          }
+        } else if (copy.type === "inbound-rtp" && copy.kind === "video") {
+          const pipe = videoReceivers[videoReceiverIdx++];
+          if (pipe) {
+            if (!copy.framesDecoded && pipe.framesDecoded > 0) {
+              copy.framesDecoded = pipe.framesDecoded;
+            }
+            if (!copy.framesPerSecond && pipe.framesDecoded > 0) {
+              copy.framesPerSecond = Number(pipe.getDecodedFps().toFixed(2));
+            }
+          }
         }
         report.set(copy.id, copy);
       }
@@ -1130,6 +1202,11 @@
           break;
         case "connectionstatechange":
           this.connectionState = ev.state;
+          if (ev.state === "connected") {
+            for (const pipe of this._senderPipelines.values()) {
+              pipe.requestKeyFrame();
+            }
+          }
           this.dispatchEvent(new Event("connectionstatechange"));
           break;
         case "negotiationneeded":
