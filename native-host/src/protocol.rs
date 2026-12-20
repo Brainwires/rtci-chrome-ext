@@ -21,6 +21,59 @@ pub const MEDIA_KIND_VIDEO: u8 = 1;
 pub const MEDIA_KIND_AUDIO: u8 = 2;
 pub const MEDIA_FLAG_KEYFRAME: u8 = 1 << 0;
 
+/// Binary DataChannel frame magic byte (`'D'`).
+pub const DC_MAGIC: u8 = 0x44;
+/// Fixed 12-byte header preceding binary DataChannel payloads:
+/// `[magic(1), flags(1), reserved(2), peer_id(4 BE), channel_id(4 BE)]`.
+pub const DC_HEADER_LEN: usize = 12;
+/// DataChannel frame flag indicating binary payload (unset = UTF-8 text).
+pub const DC_FLAG_BINARY: u8 = 1 << 0;
+
+/// Explicit codec identifier carried in byte 3 of the binary media header.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodecId {
+  #[default]
+  Unknown = 0,
+  Vp8 = 1,
+  Vp9 = 2,
+  H264 = 3,
+  Av1 = 4,
+  Opus = 5,
+}
+
+impl CodecId {
+  pub fn from_u8(value: u8) -> Self {
+    match value {
+      1 => Self::Vp8,
+      2 => Self::Vp9,
+      3 => Self::H264,
+      4 => Self::Av1,
+      5 => Self::Opus,
+      _ => Self::Unknown,
+    }
+  }
+
+  pub fn as_u8(self) -> u8 {
+    self as u8
+  }
+
+  /// Maps an RTP/WebRTC MIME type (e.g. `"video/VP8"`, `"video/H264"`,
+  /// `"audio/opus"`) to its wire `CodecId`.
+  pub fn from_mime_type(mime: &str) -> Self {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    let subtype = base.rsplit('/').next().unwrap_or(base).to_ascii_lowercase();
+    match subtype.as_str() {
+      "vp8" => Self::Vp8,
+      "vp9" => Self::Vp9,
+      "h264" | "avc" | "avc1" => Self::H264,
+      "av1" | "av01" => Self::Av1,
+      "opus" => Self::Opus,
+      _ => Self::Unknown,
+    }
+  }
+}
+
 /// Maximum Native Messaging JSON payload allowed by Chrome (1 MiB).
 const MAX_NATIVE_MESSAGE_LEN: usize = 1024 * 1024;
 
@@ -307,6 +360,12 @@ pub enum ClientRequest {
     #[serde(rename = "transceiverIdx")]
     transceiver_idx: u32,
   },
+  RequestKeyFrame {
+    #[serde(rename = "peerId")]
+    peer_id: u32,
+    #[serde(rename = "transceiverIdx")]
+    transceiver_idx: u32,
+  },
   GetStats {
     #[serde(rename = "peerId")]
     peer_id: u32,
@@ -432,6 +491,7 @@ pub struct PeerSummary {
 pub struct MediaFrameHeader {
   pub kind: u8,
   pub flags: u8,
+  pub codec_id: CodecId,
   pub peer_id: u32,
   pub transceiver_idx: u32,
   pub timestamp: u32,
@@ -449,7 +509,7 @@ pub fn encode_media_frame(header: MediaFrameHeader, payload: &[u8]) -> Vec<u8> {
   out.push(MEDIA_MAGIC);
   out.push(header.kind);
   out.push(header.flags);
-  out.push(0);
+  out.push(header.codec_id.as_u8());
   out.extend_from_slice(&header.peer_id.to_be_bytes());
   out.extend_from_slice(&header.transceiver_idx.to_be_bytes());
   out.extend_from_slice(&header.timestamp.to_be_bytes());
@@ -464,6 +524,7 @@ pub fn decode_media_frame(buf: &[u8]) -> Option<(MediaFrameHeader, &[u8])> {
   }
   let kind = buf[1];
   let flags = buf[2];
+  let codec_id = CodecId::from_u8(buf[3]);
   let peer_id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
   let transceiver_idx = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
   let timestamp = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
@@ -471,6 +532,7 @@ pub fn decode_media_frame(buf: &[u8]) -> Option<(MediaFrameHeader, &[u8])> {
     MediaFrameHeader {
       kind,
       flags,
+      codec_id,
       peer_id,
       transceiver_idx,
       timestamp,
@@ -479,26 +541,181 @@ pub fn decode_media_frame(buf: &[u8]) -> Option<(MediaFrameHeader, &[u8])> {
   ))
 }
 
+/// Decoded header of a binary WebSocket `RTCDataChannel` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataChannelFrameHeader {
+  pub flags: u8,
+  pub peer_id: u32,
+  pub channel_id: u32,
+}
+
+impl DataChannelFrameHeader {
+  pub fn is_binary(&self) -> bool {
+    (self.flags & DC_FLAG_BINARY) != 0
+  }
+}
+
+/// Encodes a binary WebSocket `RTCDataChannel` frame (zero-base64).
+pub fn encode_dc_frame(header: DataChannelFrameHeader, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(DC_HEADER_LEN + payload.len());
+  out.push(DC_MAGIC);
+  out.push(header.flags);
+  out.push(0);
+  out.push(0);
+  out.extend_from_slice(&header.peer_id.to_be_bytes());
+  out.extend_from_slice(&header.channel_id.to_be_bytes());
+  out.extend_from_slice(payload);
+  out
+}
+
+/// Decodes a binary WebSocket `RTCDataChannel` frame into `(header, payload_slice)`.
+pub fn decode_dc_frame(buf: &[u8]) -> Option<(DataChannelFrameHeader, &[u8])> {
+  if buf.len() < DC_HEADER_LEN || buf[0] != DC_MAGIC {
+    return None;
+  }
+  let flags = buf[1];
+  let peer_id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+  let channel_id = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+  Some((
+    DataChannelFrameHeader {
+      flags,
+      peer_id,
+      channel_id,
+    },
+    &buf[DC_HEADER_LEN..],
+  ))
+}
+
+/// Computes frame duration in milliseconds from two 32-bit RTP timestamps,
+/// handling unsigned 32-bit wraparound cleanly and clamping to sane bounds.
+pub fn compute_frame_duration_ms(
+  kind: u8,
+  prev_ts: Option<u32>,
+  curr_ts: u32,
+) -> f64 {
+  let (default_ms, clock_rate, min_ms, max_ms) = match kind {
+    MEDIA_KIND_AUDIO => (20.0, 48_000.0, 2.5, 120.0),
+    _ => (33.333, 90_000.0, 1.0, 1000.0),
+  };
+  let Some(prev) = prev_ts else {
+    return default_ms;
+  };
+  let delta = curr_ts.wrapping_sub(prev) as i32;
+  if delta <= 0 {
+    return default_ms;
+  }
+  let ms = (delta as f64) * 1000.0 / clock_rate;
+  ms.clamp(min_ms, max_ms)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
 
   #[test]
-  fn media_frame_roundtrip() {
-    let hdr = MediaFrameHeader {
-      kind: MEDIA_KIND_VIDEO,
-      flags: MEDIA_FLAG_KEYFRAME,
-      peer_id: 42,
-      transceiver_idx: 3,
-      timestamp: 90_000,
+  fn media_frame_roundtrip_with_codec_id() {
+    for (codec_id, expected_byte) in [
+      (CodecId::Unknown, 0u8),
+      (CodecId::Vp8, 1),
+      (CodecId::Vp9, 2),
+      (CodecId::H264, 3),
+      (CodecId::Av1, 4),
+      (CodecId::Opus, 5),
+    ] {
+      let hdr = MediaFrameHeader {
+        kind: MEDIA_KIND_VIDEO,
+        flags: MEDIA_FLAG_KEYFRAME,
+        codec_id,
+        peer_id: 42,
+        transceiver_idx: 3,
+        timestamp: 90_000,
+      };
+      let payload = b"\x00\x01\x02vp8frame";
+      let encoded = encode_media_frame(hdr, payload);
+      assert_eq!(encoded.len(), MEDIA_HEADER_LEN + payload.len());
+      assert_eq!(encoded[3], expected_byte);
+      let (decoded, body) = decode_media_frame(&encoded).expect("valid header");
+      assert_eq!(decoded, hdr);
+      assert_eq!(decoded.codec_id, codec_id);
+      assert!(decoded.is_keyframe());
+      assert_eq!(body, payload);
+    }
+  }
+
+  #[test]
+  fn codec_id_from_mime_type() {
+    assert_eq!(CodecId::from_mime_type("video/VP8"), CodecId::Vp8);
+    assert_eq!(CodecId::from_mime_type("video/vp9; profile-id=0"), CodecId::Vp9);
+    assert_eq!(CodecId::from_mime_type("video/H264"), CodecId::H264);
+    assert_eq!(CodecId::from_mime_type("video/AV1"), CodecId::Av1);
+    assert_eq!(CodecId::from_mime_type("audio/opus"), CodecId::Opus);
+    assert_eq!(CodecId::from_mime_type("audio/PCMU"), CodecId::Unknown);
+    assert_eq!(CodecId::from_u8(99), CodecId::Unknown);
+  }
+
+  #[test]
+  fn dc_frame_roundtrip() {
+    let hdr = DataChannelFrameHeader {
+      flags: DC_FLAG_BINARY,
+      peer_id: 7,
+      channel_id: 19,
     };
-    let payload = b"\x00\x01\x02vp8frame";
-    let encoded = encode_media_frame(hdr, payload);
-    assert_eq!(encoded.len(), MEDIA_HEADER_LEN + payload.len());
-    let (decoded, body) = decode_media_frame(&encoded).expect("valid header");
+    let payload = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x42];
+    let encoded = encode_dc_frame(hdr, &payload);
+    assert_eq!(encoded.len(), DC_HEADER_LEN + payload.len());
+    assert_eq!(encoded[0], DC_MAGIC);
+    let (decoded, body) = decode_dc_frame(&encoded).expect("valid dc header");
     assert_eq!(decoded, hdr);
-    assert!(decoded.is_keyframe());
-    assert_eq!(body, payload);
+    assert!(decoded.is_binary());
+    assert_eq!(body, &payload);
+
+    // Text flag unset
+    let text_hdr = DataChannelFrameHeader {
+      flags: 0,
+      peer_id: 1,
+      channel_id: 2,
+    };
+    let enc_text = encode_dc_frame(text_hdr, b"hello");
+    let (dec_text, text_body) = decode_dc_frame(&enc_text).expect("valid text dc");
+    assert!(!dec_text.is_binary());
+    assert_eq!(text_body, b"hello");
+
+    // Reject wrong magic or truncated buffer
+    assert!(decode_dc_frame(&encoded[..DC_HEADER_LEN - 1]).is_none());
+    let mut bad = encoded.clone();
+    bad[0] = MEDIA_MAGIC;
+    assert!(decode_dc_frame(&bad).is_none());
+  }
+
+  #[test]
+  fn frame_duration_handles_32bit_wraparound() {
+    // Default when no previous timestamp
+    assert!((compute_frame_duration_ms(MEDIA_KIND_VIDEO, None, 90_000) - 33.333).abs() < 0.01);
+    assert!((compute_frame_duration_ms(MEDIA_KIND_AUDIO, None, 48_000) - 20.0).abs() < 0.01);
+
+    // 60 fps video (1500 ticks at 90 kHz = 16.667 ms)
+    let d60 = compute_frame_duration_ms(MEDIA_KIND_VIDEO, Some(90_000), 91_500);
+    assert!((d60 - 16.6667).abs() < 0.01, "d60={d60}");
+
+    // 15 fps video (6000 ticks at 90 kHz = 66.667 ms)
+    let d15 = compute_frame_duration_ms(MEDIA_KIND_VIDEO, Some(90_000), 96_000);
+    assert!((d15 - 66.6667).abs() < 0.01, "d15={d15}");
+
+    // 32-bit unsigned wraparound across u32::MAX (0xFFFF_F800 + 3000 = 0x0000_03B8)
+    let prev = 0xFFFF_F800u32;
+    let curr = prev.wrapping_add(3000);
+    let wrapped = compute_frame_duration_ms(MEDIA_KIND_VIDEO, Some(prev), curr);
+    assert!((wrapped - 33.3333).abs() < 0.01, "wrapped={wrapped}");
+
+    // Audio 20 ms across wraparound (960 ticks at 48 kHz)
+    let aprev = u32::MAX - 200;
+    let acurr = aprev.wrapping_add(960);
+    let awrapped = compute_frame_duration_ms(MEDIA_KIND_AUDIO, Some(aprev), acurr);
+    assert!((awrapped - 20.0).abs() < 0.01, "awrapped={awrapped}");
+
+    // Large gap clamped to 1000 ms for video
+    let clamped = compute_frame_duration_ms(MEDIA_KIND_VIDEO, Some(0), 90_000 * 5);
+    assert_eq!(clamped, 1000.0);
   }
 
   #[test]
