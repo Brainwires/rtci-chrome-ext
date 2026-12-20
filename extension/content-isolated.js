@@ -8,6 +8,12 @@
 (() => {
   const SESSION_HINT_KEY = "__rtci_ext_enabled__";
   const HANDSHAKE_SOURCE = "rtci-ext-isolated";
+  const MEDIA_MAGIC = 0x52; // 'R'
+  const MEDIA_KIND_VIDEO = 1;
+  const MEDIA_FLAG_KEYFRAME = 1;
+  const WS_BUFFERED_AMOUNT_HIGH_WATER = 256 * 1024; // 256 KiB
+  const WS_BUFFERED_AMOUNT_LOW_WATER = 128 * 1024;  // 128 KiB
+  const MAX_OUTBOUND_QUEUE = 512;
 
   const currentOrigin =
     location.protocol === "file:" ? "file://" : location.origin;
@@ -32,7 +38,63 @@
   let outboundQueue = [];
   let reconnectTimer = null;
   let reconnectDelayMs = 300;
+  let mediaCongested = false;
+  let backpressureTimer = null;
   let closed = false;
+
+  function isMediaFrame(item) {
+    return (
+      item instanceof ArrayBuffer &&
+      item.byteLength >= 3 &&
+      new Uint8Array(item, 0, 1)[0] === MEDIA_MAGIC
+    );
+  }
+
+  function isDroppableVideoFrame(item) {
+    if (!(item instanceof ArrayBuffer) || item.byteLength < 3) return false;
+    const header = new Uint8Array(item, 0, 3);
+    return (
+      header[0] === MEDIA_MAGIC &&
+      header[1] === MEDIA_KIND_VIDEO &&
+      (header[2] & MEDIA_FLAG_KEYFRAME) === 0
+    );
+  }
+
+  function clearBackpressureTimer() {
+    if (backpressureTimer) {
+      clearInterval(backpressureTimer);
+      backpressureTimer = null;
+    }
+  }
+
+  function setMediaCongested(congested) {
+    if (mediaCongested === congested) return;
+    mediaCongested = congested;
+    if (port) {
+      port.postMessage({
+        type: "bridgeBackpressure",
+        congested,
+        bufferedAmount: ws ? ws.bufferedAmount : 0,
+      });
+    }
+    if (congested) {
+      if (!backpressureTimer) {
+        backpressureTimer = setInterval(() => {
+          if (
+            closed ||
+            !ws ||
+            ws.readyState !== WebSocket.OPEN ||
+            ws.bufferedAmount <= WS_BUFFERED_AMOUNT_LOW_WATER
+          ) {
+            clearBackpressureTimer();
+            setMediaCongested(false);
+          }
+        }, 50);
+      }
+    } else {
+      clearBackpressureTimer();
+    }
+  }
 
   function buildWsUrl() {
     if (!bridgeUrl) return null;
@@ -48,6 +110,13 @@
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     while (outboundQueue.length > 0) {
       const item = outboundQueue.shift();
+      if (
+        isDroppableVideoFrame(item) &&
+        ws.bufferedAmount > WS_BUFFERED_AMOUNT_HIGH_WATER
+      ) {
+        setMediaCongested(true);
+        continue;
+      }
       try {
         ws.send(item);
       } catch {
@@ -58,16 +127,36 @@
 
   function sendToBridge(item) {
     if (ws && ws.readyState === WebSocket.OPEN) {
+      if (
+        isDroppableVideoFrame(item) &&
+        ws.bufferedAmount > WS_BUFFERED_AMOUNT_HIGH_WATER
+      ) {
+        setMediaCongested(true);
+        return false;
+      }
+      if (mediaCongested && ws.bufferedAmount <= WS_BUFFERED_AMOUNT_LOW_WATER) {
+        setMediaCongested(false);
+      }
       try {
         ws.send(item);
-        return;
+        if (ws.bufferedAmount > WS_BUFFERED_AMOUNT_HIGH_WATER) {
+          setMediaCongested(true);
+        }
+        return true;
       } catch {
-        // fall through to queue
+        // fall through to queue for non-media control/DC frames
       }
     }
-    if (outboundQueue.length < 512) {
-      outboundQueue.push(item);
+    // Never queue stale media frames while disconnected; reserve queue for
+    // control JSON and reliable binary DataChannel frames.
+    if (isMediaFrame(item)) {
+      return false;
     }
+    if (outboundQueue.length < MAX_OUTBOUND_QUEUE) {
+      outboundQueue.push(item);
+      return true;
+    }
+    return false;
   }
 
   function connectBridge() {
@@ -128,6 +217,7 @@
 
     ws.onclose = () => {
       ws = null;
+      setMediaCongested(false);
       if (port) {
         port.postMessage({
           type: "bridgeStatus",
@@ -203,6 +293,7 @@
 
   window.addEventListener("pagehide", () => {
     closed = true;
+    clearBackpressureTimer();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -216,6 +307,23 @@
       ws = null;
     }
   });
+
+  if (typeof globalThis.__RTCI_ISOLATED_TEST_HOOK__ === "function") {
+    globalThis.__RTCI_ISOLATED_TEST_HOOK__({
+      isMediaFrame,
+      isDroppableVideoFrame,
+      sendToBridge,
+      flushOutbound,
+      getOutboundQueue: () => outboundQueue,
+      getWs: () => ws,
+      setWs: (mockWs) => {
+        ws = mockWs;
+      },
+      isMediaCongested: () => mediaCongested,
+      WS_BUFFERED_AMOUNT_HIGH_WATER,
+      WS_BUFFERED_AMOUNT_LOW_WATER,
+    });
+  }
 
   chrome.runtime.sendMessage(
     { type: "getOriginConfig", origin: currentOrigin },

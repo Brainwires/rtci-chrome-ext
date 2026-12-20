@@ -10,11 +10,12 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
 use rtci_chrome_bridge::BridgeHandle;
-use rtci_chrome_bridge::protocol::generate_token_hex;
+use rtci_chrome_bridge::protocol::{
+  DC_FLAG_BINARY, DataChannelFrameHeader, decode_dc_frame, encode_dc_frame,
+  generate_token_hex,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -25,6 +26,7 @@ struct WsClient {
   ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
   next_req_id: u64,
   queued_events: VecDeque<Value>,
+  queued_binary: VecDeque<Vec<u8>>,
 }
 
 impl WsClient {
@@ -34,7 +36,45 @@ impl WsClient {
       ws,
       next_req_id: 1,
       queued_events: VecDeque::new(),
+      queued_binary: VecDeque::new(),
     }
+  }
+
+  async fn send_binary(&mut self, data: Vec<u8>) {
+    self
+      .ws
+      .send(Message::Binary(data.into()))
+      .await
+      .expect("WS binary send");
+  }
+
+  async fn wait_for_binary(&mut self, wait: Duration) -> Vec<u8> {
+    if let Some(bin) = self.queued_binary.pop_front() {
+      return bin;
+    }
+    timeout(wait, async {
+      loop {
+        let msg = self
+          .ws
+          .next()
+          .await
+          .expect("WS open")
+          .expect("WS frame");
+        match msg {
+          Message::Binary(bin) => return bin.to_vec(),
+          Message::Text(text) => {
+            if let Ok(val) = serde_json::from_str::<Value>(&text)
+              && val.get("type").and_then(Value::as_str) == Some("event")
+            {
+              self.queued_events.push_back(val);
+            }
+          }
+          _ => {}
+        }
+      }
+    })
+    .await
+    .expect("timed out waiting for binary WS frame")
   }
 
   /// Sends a JSON request with an auto-incrementing `reqId` and waits for the
@@ -61,22 +101,28 @@ impl WsClient {
           .await
           .expect("WS stream open")
           .expect("WS frame");
-        let Message::Text(text) = msg else {
-          continue;
-        };
-        let val: Value = serde_json::from_str(&text).expect("valid JSON");
-        if val.get("type").and_then(Value::as_str) == Some("response")
-          && val.get("reqId").and_then(Value::as_u64) == Some(req_id)
-        {
-          assert_eq!(
-            val.get("ok").and_then(Value::as_bool),
-            Some(true),
-            "RPC failed: {val}"
-          );
-          return val.get("result").cloned().unwrap_or(Value::Null);
-        }
-        if val.get("type").and_then(Value::as_str) == Some("event") {
-          self.queued_events.push_back(val);
+        match msg {
+          Message::Binary(bin) => {
+            self.queued_binary.push_back(bin.to_vec());
+            continue;
+          }
+          Message::Text(text) => {
+            let val: Value = serde_json::from_str(&text).expect("valid JSON");
+            if val.get("type").and_then(Value::as_str) == Some("response")
+              && val.get("reqId").and_then(Value::as_u64) == Some(req_id)
+            {
+              assert_eq!(
+                val.get("ok").and_then(Value::as_bool),
+                Some(true),
+                "RPC failed: {val}"
+              );
+              return val.get("result").cloned().unwrap_or(Value::Null);
+            }
+            if val.get("type").and_then(Value::as_str) == Some("event") {
+              self.queued_events.push_back(val);
+            }
+          }
+          _ => continue,
         }
       }
     })
@@ -93,12 +139,18 @@ impl WsClient {
     timeout(wait, async {
       loop {
         let msg = self.ws.next().await?.ok()?;
-        let Message::Text(text) = msg else {
-          continue;
-        };
-        let val: Value = serde_json::from_str(&text).ok()?;
-        if val.get("type").and_then(Value::as_str) == Some("event") {
-          return Some(val);
+        match msg {
+          Message::Binary(bin) => {
+            self.queued_binary.push_back(bin.to_vec());
+            continue;
+          }
+          Message::Text(text) => {
+            let val: Value = serde_json::from_str(&text).ok()?;
+            if val.get("type").and_then(Value::as_str) == Some("event") {
+              return Some(val);
+            }
+          }
+          _ => continue,
         }
       }
     })
@@ -124,15 +176,21 @@ impl WsClient {
           .await
           .expect("WS open")
           .expect("WS frame");
-        let Message::Text(text) = msg else {
-          continue;
-        };
-        let val: Value = serde_json::from_str(&text).expect("valid JSON");
-        if val.get("type").and_then(Value::as_str) == Some("event") {
-          if pred(&val) {
-            return val;
+        match msg {
+          Message::Binary(bin) => {
+            self.queued_binary.push_back(bin.to_vec());
+            continue;
           }
-          deferred.push_back(val);
+          Message::Text(text) => {
+            let val: Value = serde_json::from_str(&text).expect("valid JSON");
+            if val.get("type").and_then(Value::as_str) == Some("event") {
+              if pred(&val) {
+                return val;
+              }
+              deferred.push_back(val);
+            }
+          }
+          _ => continue,
         }
       }
     })
@@ -336,30 +394,24 @@ async fn two_tabs_full_rtci_datachannel_roundtrip_and_telemetry() {
   assert_eq!(text_ev["binary"], false);
   assert_eq!(text_ev["data"], "hello from native rtci!");
 
-  // 7. Round-trip binary payload (Tab B -> Tab A).
+  // 7. Round-trip zero-base64 binary DataChannel payload (Tab B -> Tab A).
   let raw_bytes: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
-  let b64 = BASE64.encode(&raw_bytes);
-  tab_b
-    .rpc(json!({
-      "type": "sendDataChannel",
-      "peerId": 2,
-      "channelId": ch_b,
-      "data": b64,
-      "binary": true
-    }))
-    .await;
+  let out_frame = encode_dc_frame(
+    DataChannelFrameHeader {
+      flags: DC_FLAG_BINARY,
+      peer_id: 2,
+      channel_id: ch_b,
+    },
+    &raw_bytes,
+  );
+  tab_b.send_binary(out_frame).await;
 
-  let bin_ev = tab_a
-    .wait_for_event(Duration::from_secs(5), |ev| {
-      ev["event"] == "datachannelmessage"
-    })
-    .await;
-  assert_eq!(bin_ev["channelId"].as_u64(), Some(u64::from(ch_a)));
-  assert_eq!(bin_ev["binary"], true);
-  let decoded = BASE64
-    .decode(bin_ev["data"].as_str().expect("base64 string"))
-    .expect("valid base64");
-  assert_eq!(decoded, raw_bytes);
+  let bin_frame = tab_a.wait_for_binary(Duration::from_secs(5)).await;
+  let (hdr, body) = decode_dc_frame(&bin_frame).expect("valid binary DC frame");
+  assert_eq!(hdr.peer_id, 1);
+  assert_eq!(hdr.channel_id, ch_a);
+  assert!(hdr.is_binary());
+  assert_eq!(body, raw_bytes.as_slice());
 
   // 8. Query `getStats` on Tab A.
   let stats_res = tab_a

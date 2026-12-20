@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -28,7 +28,11 @@ use tracing::{debug, info, warn};
 use crate::protocol::{
   ClientEnvelope, ClientRequest, RpcError, ServerResponse, constant_time_eq,
 };
-use crate::session::{BridgeState, handle_request};
+use crate::session::{BridgeState, handle_request, ws_channel};
+
+/// Maximum number of ready outbound WebSocket messages coalesced into a single
+/// `feed()` + `flush()` write batch.
+const WS_WRITE_BATCH_MAX: usize = 64;
 
 /// Handle to a running background bridge server thread.
 pub struct BridgeHandle {
@@ -123,6 +127,9 @@ pub async fn run_server(
       accepted = listener.accept() => {
         match accepted {
           Ok((stream, peer_addr)) => {
+            if let Err(e) = stream.set_nodelay(true) {
+              debug!("failed to set TCP_NODELAY for {peer_addr}: {e}");
+            }
             let state = state.clone();
             let expected_token = expected_token.clone();
             tokio::task::spawn_local(async move {
@@ -279,13 +286,56 @@ async fn handle_connection(
   };
 
   let (mut ws_sink, mut ws_source) = ws_stream.split();
-  let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+  let (out_tx, mut out_rx) = ws_channel();
 
-  // Writer task pumps outgoing JSON responses/events and binary media frames.
+  // Writer task pumps outgoing JSON responses/events (high priority) and
+  // binary media frames, coalescing immediately ready frames with `feed()` +
+  // a single `flush()` to avoid per-frame TCP flush overhead.
   let writer_task = tokio::task::spawn_local(async move {
-    while let Some(msg) = out_rx.recv().await {
-      if ws_sink.send(msg).await.is_err() {
-        break;
+    'writer: loop {
+      let first = tokio::select! {
+        biased;
+        msg = out_rx.control_rx.recv() => match msg {
+          Some(m) => m,
+          None => break 'writer,
+        },
+        msg = out_rx.media_rx.recv() => match msg {
+          Some(m) => m,
+          None => {
+            while let Ok(m) = out_rx.control_rx.try_recv() {
+              if ws_sink.feed(m).await.is_err() {
+                break 'writer;
+              }
+            }
+            let _ = ws_sink.flush().await;
+            break 'writer;
+          }
+        }
+      };
+
+      if ws_sink.feed(first).await.is_err() {
+        break 'writer;
+      }
+
+      let mut batched = 1usize;
+      while batched < WS_WRITE_BATCH_MAX {
+        let next = out_rx
+          .control_rx
+          .try_recv()
+          .or_else(|_| out_rx.media_rx.try_recv());
+        match next {
+          Ok(m) => {
+            if ws_sink.feed(m).await.is_err() {
+              break 'writer;
+            }
+            batched += 1;
+          }
+          Err(_) => break,
+        }
+      }
+
+      if ws_sink.flush().await.is_err() {
+        break 'writer;
       }
     }
     let _ = ws_sink.close().await;
@@ -313,9 +363,7 @@ async fn handle_connection(
               None,
               RpcError::new("SyntaxError", format!("invalid JSON request: {e}")),
             );
-            if let Ok(s) = serde_json::to_string(&err_resp) {
-              let _ = out_tx.send(Message::Text(s.into()));
-            }
+            out_tx.try_send_json_control(&err_resp);
             continue;
           }
         };
@@ -330,18 +378,14 @@ async fn handle_connection(
                 envelope.req_id,
                 serde_json::json!({ "authenticated": true }),
               );
-              if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = out_tx.send(Message::Text(s.into()));
-              }
+              out_tx.try_send_json_control(&resp);
             }
             _ => {
               let resp = ServerResponse::err(
                 envelope.req_id,
                 RpcError::new("NotAllowedError", "authentication required"),
               );
-              if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = out_tx.send(Message::Text(s.into()));
-              }
+              out_tx.try_send_json_control(&resp);
               break;
             }
           }
@@ -357,7 +401,7 @@ async fn handle_connection(
         session.borrow().handle_binary(&bin);
       }
       Message::Ping(payload) => {
-        let _ = out_tx.send(Message::Pong(payload));
+        out_tx.try_send_control(Message::Pong(payload));
       }
       Message::Pong(_) => {}
       Message::Close(_) => break,

@@ -17,6 +17,28 @@
   const MEDIA_KIND_AUDIO = 2;
   const MEDIA_FLAG_KEYFRAME = 1;
 
+  const DC_MAGIC = 0x44; // 'D'
+  const DC_HEADER_LEN = 12;
+  const DC_FLAG_BINARY = 1;
+
+  const CODEC_UNKNOWN = 0;
+  const CODEC_VP8 = 1;
+  const CODEC_VP9 = 2;
+  const CODEC_H264 = 3;
+  const CODEC_AV1 = 4;
+  const CODEC_OPUS = 5;
+
+  const MIN_VIDEO_BITRATE_BPS = 150_000;
+  const MAX_VIDEO_BITRATE_BPS = 4_000_000;
+  const DEFAULT_VIDEO_BITRATE_BPS = 800_000;
+  const BITRATE_HYSTERESIS_RATIO = 0.10;
+  const BITRATE_COOLDOWN_MS = 500;
+  const DECODE_QUEUE_DROP_THRESHOLD = 3;
+  const KEYFRAME_REQUEST_COOLDOWN_MS = 1000;
+
+  const utf8Encoder = new TextEncoder();
+  const utf8Decoder = new TextDecoder();
+
   const NativeRTCPeerConnection = window.RTCPeerConnection;
   const NativeRTCSessionDescription = window.RTCSessionDescription;
   const NativeRTCIceCandidate = window.RTCIceCandidate;
@@ -25,6 +47,7 @@
   let installed = false;
   let bridgePort = null;
   let bridgeConnected = false;
+  let bridgeMediaCongested = false;
   let bridgeMode = "native";
   let bridgeError = null;
   let nextReqId = 1;
@@ -34,19 +57,26 @@
   const pendingRpcs = new Map();
   const activePeers = new Map();
 
-  // --- Base64 helpers for binary DataChannel payloads ---
-  function uint8ToBase64(bytes) {
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(
-        null,
-        bytes.subarray(i, Math.min(i + chunk, bytes.length))
-      );
+  function codecIdToWebCodecsConfig(codecId, kind) {
+    switch (codecId) {
+      case CODEC_VP8:
+        return { codec: "vp8" };
+      case CODEC_VP9:
+        return { codec: "vp09.00.10.08" };
+      case CODEC_H264:
+        return { codec: "avc1.42E01F" };
+      case CODEC_AV1:
+        return { codec: "av01.0.04M.08" };
+      case CODEC_OPUS:
+        return { codec: "opus", sampleRate: 48000, numberOfChannels: 2 };
+      default:
+        return kind === "audio"
+          ? { codec: "opus", sampleRate: 48000, numberOfChannels: 2 }
+          : { codec: "vp8" };
     }
-    return btoa(binary);
   }
 
+  // --- Legacy Base64 fallback for JSON binary DataChannel events ---
   function base64ToArrayBuffer(b64) {
     const bin = atob(b64);
     const out = new Uint8Array(bin.length);
@@ -82,6 +112,14 @@
     // Media frames generated before bridge handshake are safe to drop.
   }
 
+  function sendBinaryControl(buffer) {
+    if (bridgePort) {
+      bridgePort.postMessage(buffer, [buffer]);
+    } else {
+      prePortQueue.push({ kind: "binary", data: buffer });
+    }
+  }
+
   function rpc(payload) {
     const reqId = nextReqId++;
     const msg = { ...payload, reqId };
@@ -94,7 +132,13 @@
   function handlePortMessage(ev) {
     const data = ev.data;
     if (data instanceof ArrayBuffer) {
-      handleInboundMediaFrame(data);
+      if (data.byteLength < 1) return;
+      const magic = new Uint8Array(data, 0, 1)[0];
+      if (magic === MEDIA_MAGIC) {
+        handleInboundMediaFrame(data);
+      } else if (magic === DC_MAGIC) {
+        handleInboundDcFrame(data);
+      }
       return;
     }
     if (!data || typeof data !== "object") return;
@@ -105,6 +149,19 @@
       if (window.__RTCI_CHROME_EXT__) {
         window.__RTCI_CHROME_EXT__.bridgeConnected = bridgeConnected;
         window.__RTCI_CHROME_EXT__.bridgeError = bridgeError;
+      }
+      return;
+    }
+
+    if (data.type === "bridgeBackpressure") {
+      const wasCongested = bridgeMediaCongested;
+      bridgeMediaCongested = Boolean(data.congested);
+      if (wasCongested && !bridgeMediaCongested) {
+        for (const peer of activePeers.values()) {
+          for (const pipe of peer._senderPipelines.values()) {
+            pipe.onBackpressureCleared();
+          }
+        }
       }
       return;
     }
@@ -140,6 +197,7 @@
     if (view.getUint8(0) !== MEDIA_MAGIC) return;
     const kind = view.getUint8(1);
     const flags = view.getUint8(2);
+    const codecId = view.getUint8(3);
     const peerId = view.getUint32(4, false);
     const transceiverIdx = view.getUint32(8, false);
     const timestamp = view.getUint32(12, false);
@@ -150,6 +208,7 @@
       peer._handleInboundMediaFrame({
         kind,
         keyFrame: (flags & MEDIA_FLAG_KEYFRAME) !== 0,
+        codecId,
         transceiverIdx,
         timestamp,
         payload,
@@ -157,18 +216,106 @@
     }
   }
 
-  function encodeMediaPacket(kind, keyFrame, peerId, transceiverIdx, timestamp, bytes) {
+  function decodeDcPacket(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < DC_HEADER_LEN) {
+      return null;
+    }
+    const view = new DataView(buffer);
+    if (view.getUint8(0) !== DC_MAGIC) return null;
+    const flags = view.getUint8(1);
+    const peerId = view.getUint32(4, false);
+    const channelId = view.getUint32(8, false);
+    const payload = buffer.slice(DC_HEADER_LEN);
+    return {
+      flags,
+      binary: (flags & DC_FLAG_BINARY) !== 0,
+      peerId,
+      channelId,
+      payload,
+    };
+  }
+
+  function handleInboundDcFrame(buffer) {
+    const decoded = decodeDcPacket(buffer);
+    if (!decoded) return;
+    const peer = activePeers.get(decoded.peerId);
+    if (peer) {
+      peer._handleInboundDcFrame(decoded);
+    }
+  }
+
+  function encodeMediaPacket(
+    kind,
+    keyFrame,
+    peerId,
+    transceiverIdx,
+    timestamp,
+    bytes,
+    codecId
+  ) {
+    const resolvedCodecId =
+      codecId != null
+        ? codecId
+        : kind === MEDIA_KIND_AUDIO
+          ? CODEC_OPUS
+          : CODEC_VP8;
     const buf = new ArrayBuffer(MEDIA_HEADER_LEN + bytes.byteLength);
     const view = new DataView(buf);
     view.setUint8(0, MEDIA_MAGIC);
     view.setUint8(1, kind);
     view.setUint8(2, keyFrame ? MEDIA_FLAG_KEYFRAME : 0);
-    view.setUint8(3, 0);
+    view.setUint8(3, resolvedCodecId & 0xff);
     view.setUint32(4, peerId >>> 0, false);
     view.setUint32(8, transceiverIdx >>> 0, false);
     view.setUint32(12, timestamp >>> 0, false);
     new Uint8Array(buf, MEDIA_HEADER_LEN).set(bytes);
     return buf;
+  }
+
+  function encodeDcPacket(flags, peerId, channelId, bytes) {
+    const buf = new ArrayBuffer(DC_HEADER_LEN + bytes.byteLength);
+    const view = new DataView(buf);
+    view.setUint8(0, DC_MAGIC);
+    view.setUint8(1, flags & 0xff);
+    view.setUint16(2, 0, false);
+    view.setUint32(4, peerId >>> 0, false);
+    view.setUint32(8, channelId >>> 0, false);
+    new Uint8Array(buf, DC_HEADER_LEN).set(bytes);
+    return buf;
+  }
+
+  // --- Signed 32-bit modular RTP timestamp unwrapper ---
+  class RtpTimestampUnwrapper {
+    constructor(clockRate) {
+      this.clockRate = clockRate;
+      this.clockRateBig = BigInt(clockRate);
+      this.lastRtpTs = null;
+      this.unwrappedTicks = 0n;
+      this.lastTimestampUs = null;
+    }
+
+    unwrap(rtpTs) {
+      const u32 = rtpTs >>> 0;
+      if (this.lastRtpTs === null) {
+        this.lastRtpTs = u32;
+        this.unwrappedTicks = 0n;
+        this.lastTimestampUs = 0;
+        return { timestampUs: 0, durationUs: undefined };
+      }
+      // Signed 32-bit modular delta handles wraparound across 0xFFFFFFFF -> 0.
+      const deltaTicks = (u32 - this.lastRtpTs) | 0;
+      this.lastRtpTs = u32;
+      this.unwrappedTicks += BigInt(deltaTicks);
+      const ticks = this.unwrappedTicks < 0n ? 0n : this.unwrappedTicks;
+      const timestampUs = Number((ticks * 1_000_000n) / this.clockRateBig);
+      const deltaUs =
+        this.lastTimestampUs !== null ? timestampUs - this.lastTimestampUs : 0;
+      this.lastTimestampUs = timestampUs;
+      return {
+        timestampUs,
+        durationUs: deltaUs > 0 ? deltaUs : undefined,
+      };
+    }
   }
 
   // --- EventTarget helper with IDL on* attribute binding ---
@@ -252,60 +399,72 @@
         );
       }
 
-      let payload;
-      let binary = false;
-      let byteLen = 0;
-
-      if (typeof data === "string") {
-        payload = data;
-        binary = false;
-        byteLen = new TextEncoder().encode(data).byteLength;
-      } else if (data instanceof ArrayBuffer) {
-        const bytes = new Uint8Array(data);
-        payload = uint8ToBase64(bytes);
-        binary = true;
-        byteLen = bytes.byteLength;
-      } else if (ArrayBuffer.isView(data)) {
-        const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        payload = uint8ToBase64(bytes);
-        binary = true;
-        byteLen = bytes.byteLength;
-      } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+      if (typeof Blob !== "undefined" && data instanceof Blob) {
         data.arrayBuffer().then((buf) => {
           if (this.readyState === "open") this.send(buf);
         });
         return;
-      } else {
-        payload = String(data);
-        binary = false;
-        byteLen = payload.length;
       }
 
+      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        const bytes =
+          data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        this.bufferedAmount += bytes.byteLength;
+        if (this._channelId != null) {
+          const packet = encodeDcPacket(
+            DC_FLAG_BINARY,
+            this._peer._peerId,
+            this._channelId,
+            bytes
+          );
+          sendBinaryControl(packet);
+        } else {
+          // Copy bytes before returning so caller mutations don't corrupt the
+          // deferred send while channelId resolves.
+          const copy = new Uint8Array(bytes);
+          this._readyPromise
+            .then((channelId) => {
+              if (channelId == null) return;
+              const packet = encodeDcPacket(
+                DC_FLAG_BINARY,
+                this._peer._peerId,
+                channelId,
+                copy
+              );
+              sendBinaryControl(packet);
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      const payload = typeof data === "string" ? data : String(data);
+      const byteLen = utf8Encoder.encode(payload).byteLength;
       this.bufferedAmount += byteLen;
-      this._readyPromise
-        .then((channelId) => {
-          if (channelId == null) return;
-          return rpc({
-            type: "sendDataChannel",
-            peerId: this._peer._peerId,
-            channelId,
-            data: payload,
-            binary,
-          });
-        })
-        .then((res) => {
-          if (res && typeof res.bufferedAmount === "number") {
-            const prev = this.bufferedAmount;
-            this.bufferedAmount = res.bufferedAmount;
-            if (
-              prev > this.bufferedAmountLowThreshold &&
-              this.bufferedAmount <= this.bufferedAmountLowThreshold
-            ) {
-              this.dispatchEvent(new Event("bufferedamountlow"));
-            }
-          }
-        })
-        .catch(() => {});
+      if (this._channelId != null) {
+        sendControl({
+          type: "sendDataChannel",
+          peerId: this._peer._peerId,
+          channelId: this._channelId,
+          data: payload,
+          binary: false,
+        });
+      } else {
+        this._readyPromise
+          .then((channelId) => {
+            if (channelId == null) return;
+            sendControl({
+              type: "sendDataChannel",
+              peerId: this._peer._peerId,
+              channelId,
+              data: payload,
+              binary: false,
+            });
+          })
+          .catch(() => {});
+      }
     }
 
     close() {
@@ -370,6 +529,19 @@
       this.dispatchEvent(new MessageEvent("message", { data: msgData }));
     }
 
+    _onBinaryMessage(arrayBuffer, isBinary = true) {
+      let msgData;
+      if (!isBinary) {
+        msgData = utf8Decoder.decode(new Uint8Array(arrayBuffer));
+      } else {
+        msgData =
+          this.binaryType === "blob" && typeof Blob !== "undefined"
+            ? new Blob([arrayBuffer])
+            : arrayBuffer;
+      }
+      this.dispatchEvent(new MessageEvent("message", { data: msgData }));
+    }
+
     _onError(ev) {
       const errEv = new Event("error");
       errEv.error = makeDomError(
@@ -386,7 +558,7 @@
 
   // --- WebCodecs Media Pipeline (graceful fallback when unavailable) ---
   class WebCodecsSenderPipeline {
-    constructor(peerId, transceiverIdx, track) {
+    constructor(peerId, transceiverIdx, track, opts = {}) {
       this.peerId = peerId;
       this.transceiverIdx = transceiverIdx;
       this.track = track;
@@ -397,6 +569,18 @@
       this.firstEncodedAtMs = null;
       this.encoder = null;
       this.reader = null;
+      this.codecString = track && track.kind === "audio" ? "opus" : "vp8";
+      this.codecId = track && track.kind === "audio" ? CODEC_OPUS : CODEC_VP8;
+      this.configuredWidth = 0;
+      this.configuredHeight = 0;
+      this.targetBitrate = DEFAULT_VIDEO_BITRATE_BPS;
+      this.configuredBitrate = 0;
+      this.lastBitrateReconfigureMs = -Infinity;
+      this.minBitrate = opts.minBitrate ?? MIN_VIDEO_BITRATE_BPS;
+      this.maxBitrate = opts.maxBitrate ?? MAX_VIDEO_BITRATE_BPS;
+      this.bitrateHysteresis = opts.bitrateHysteresis ?? BITRATE_HYSTERESIS_RATIO;
+      this.bitrateCooldownMs = opts.bitrateCooldownMs ?? BITRATE_COOLDOWN_MS;
+      this.droppedWhileCongested = false;
       this._start();
     }
 
@@ -408,6 +592,61 @@
 
     requestKeyFrame() {
       this.forceKeyFrame = true;
+    }
+
+    onBackpressureCleared() {
+      if (this.droppedWhileCongested) {
+        this.droppedWhileCongested = false;
+        this.forceKeyFrame = true;
+      }
+    }
+
+    /**
+     * Smoothly adapts VideoEncoder bitrate from live GCC BWE estimates with
+     * clamping, >=10% hysteresis, and >=500 ms cooldown.
+     */
+    updateTargetBitrate(bps, nowMs = performance.now()) {
+      if (!Number.isFinite(bps) || bps <= 0) return false;
+      const clamped = Math.round(
+        Math.min(this.maxBitrate, Math.max(this.minBitrate, bps))
+      );
+      this.targetBitrate = clamped;
+
+      if (
+        this.stopped ||
+        !this.encoder ||
+        this.encoder.state !== "configured" ||
+        !this.configuredWidth ||
+        !this.configuredHeight
+      ) {
+        return false;
+      }
+      if (this.configuredBitrate > 0) {
+        const deltaRatio =
+          Math.abs(clamped - this.configuredBitrate) / this.configuredBitrate;
+        if (deltaRatio < this.bitrateHysteresis) {
+          return false;
+        }
+      }
+      if (nowMs - this.lastBitrateReconfigureMs < this.bitrateCooldownMs) {
+        return false;
+      }
+
+      try {
+        this.encoder.configure({
+          codec: this.codecString,
+          width: this.configuredWidth,
+          height: this.configuredHeight,
+          bitrate: clamped,
+          framerate: 30,
+          latencyMode: "realtime",
+        });
+        this.configuredBitrate = clamped;
+        this.lastBitrateReconfigureMs = nowMs;
+        return true;
+      } catch {
+        return false;
+      }
     }
 
     stop() {
@@ -446,8 +685,6 @@
         const processor = new MediaStreamTrackProcessor({ track: this.track });
         this.reader = processor.readable.getReader();
 
-        let configuredWidth = 0;
-        let configuredHeight = 0;
         let baseChunkTsUs = null;
 
         this.encoder = new VideoEncoder({
@@ -459,7 +696,7 @@
             }
             const bytes = new Uint8Array(chunk.byteLength);
             chunk.copyTo(bytes);
-            // Convert WebCodecs microseconds timestamp -> strictly non-zero 90 kHz RTP clock.
+            // Convert WebCodecs microseconds timestamp -> 90 kHz RTP clock.
             const rawTs = typeof chunk.timestamp === "number" ? chunk.timestamp : 0;
             if (baseChunkTsUs == null) baseChunkTsUs = rawTs;
             const deltaUs = Math.max(0, rawTs - baseChunkTsUs);
@@ -470,7 +707,8 @@
               this.peerId,
               this.transceiverIdx,
               rtpTs,
-              bytes
+              bytes,
+              this.codecId
             );
             sendBinaryMedia(packet);
           },
@@ -483,25 +721,27 @@
           try {
             const w = frame.displayWidth || frame.codedWidth || 640;
             const h = frame.displayHeight || frame.codedHeight || 480;
-            if (w !== configuredWidth || h !== configuredHeight) {
-              configuredWidth = w;
-              configuredHeight = h;
+            if (w !== this.configuredWidth || h !== this.configuredHeight) {
+              this.configuredWidth = w;
+              this.configuredHeight = h;
+              this.configuredBitrate = this.targetBitrate;
+              this.lastBitrateReconfigureMs = performance.now();
               this.encoder.configure({
-                codec: "vp8",
+                codec: this.codecString,
                 width: w,
                 height: h,
-                bitrate: 800_000,
+                bitrate: this.targetBitrate,
                 framerate: 30,
                 latencyMode: "realtime",
               });
               this.forceKeyFrame = true;
             }
-            if (this.encoder.encodeQueueSize < 4) {
-              const keyFrame =
-                this.forceKeyFrame ||
-                this.frameCount === 10 ||
-                this.frameCount === 25 ||
-                this.frameCount % 60 === 0;
+            if (bridgeMediaCongested && !this.forceKeyFrame) {
+              this.droppedWhileCongested = true;
+            } else if (this.encoder.encodeQueueSize < 4) {
+              // Keyframes are sent only on initial frame, resolution reconfigure,
+              // connection open, congestion recovery, or explicit PLI request.
+              const keyFrame = this.forceKeyFrame;
               this.forceKeyFrame = false;
               this.frameCount += 1;
               this.encoder.encode(frame, { keyFrame });
@@ -528,7 +768,7 @@
             if (this.stopped) return;
             const bytes = new Uint8Array(chunk.byteLength);
             chunk.copyTo(bytes);
-            // Convert microseconds -> strictly non-zero 48 kHz RTP clock.
+            // Convert microseconds -> 48 kHz RTP clock.
             const rawTs = typeof chunk.timestamp === "number" ? chunk.timestamp : 0;
             if (baseAudioTsUs == null) baseAudioTsUs = rawTs;
             const deltaUs = Math.max(0, rawTs - baseAudioTsUs);
@@ -539,7 +779,8 @@
               this.peerId,
               this.transceiverIdx,
               rtpTs,
-              bytes
+              bytes,
+              CODEC_OPUS
             );
             sendBinaryMedia(packet);
           },
@@ -573,22 +814,143 @@
   }
 
   class WebCodecsReceiverPipeline {
-    constructor(kind) {
+    constructor(kind, opts = {}) {
       this.kind = kind;
       this.stopped = false;
       this.seenKeyFrame = false;
       this.framesDecoded = 0;
+      this.framesDropped = 0;
+      this.decoderRecoveries = 0;
       this.firstDecodedAtMs = null;
       this.decoder = null;
       this.writer = null;
+      this._pendingFrame = null;
+      this._draining = false;
+      this.codecId =
+        opts.codecId ?? (kind === "audio" ? CODEC_OPUS : CODEC_VP8);
+      this.onRequestKeyFrame = opts.onRequestKeyFrame || null;
+      this.keyFrameRequestCooldownMs =
+        opts.keyFrameRequestCooldownMs ?? KEYFRAME_REQUEST_COOLDOWN_MS;
+      this.lastKeyFrameRequestMs = -Infinity;
+      this._lastRecoverAttemptMs = -Infinity;
+      this.decodeQueueLimit =
+        opts.decodeQueueLimit ?? DECODE_QUEUE_DROP_THRESHOLD;
+      this.timestampUnwrapper = new RtpTimestampUnwrapper(
+        kind === "audio" ? 48000 : 90000
+      );
       this.track = this._createTrack(kind);
-      this._initDecoder();
+      this._initDecoder(this.codecId);
     }
 
     getDecodedFps() {
       if (!this.framesDecoded || this.firstDecodedAtMs == null) return 0;
       const elapsedSec = (performance.now() - this.firstDecodedAtMs) / 1000;
       return elapsedSec > 0.05 ? this.framesDecoded / elapsedSec : 0;
+    }
+
+    _requestKeyFrame(nowMs = performance.now()) {
+      if (this.kind !== "video" || this.stopped || !this.onRequestKeyFrame) {
+        return false;
+      }
+      if (nowMs - this.lastKeyFrameRequestMs < this.keyFrameRequestCooldownMs) {
+        return false;
+      }
+      this.lastKeyFrameRequestMs = nowMs;
+      try {
+        this.onRequestKeyFrame();
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+
+    _enqueueOutputFrame(frame) {
+      if (this.stopped || !this.writer) {
+        try {
+          frame.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (this.kind === "video") {
+        this.framesDecoded += 1;
+        if (this.firstDecodedAtMs == null) {
+          this.firstDecodedAtMs = performance.now();
+        }
+      }
+      // Enforce writer.desiredSize backpressure so we never exhaust Chrome's
+      // GPU VideoFrame pool: hold at most one pending latest frame and close
+      // the oldest superseded frame immediately.
+      if (
+        !this._draining &&
+        (this.writer.desiredSize == null || this.writer.desiredSize > 0)
+      ) {
+        this._writeOutputFrame(frame);
+      } else {
+        if (this._pendingFrame) {
+          try {
+            this._pendingFrame.close();
+          } catch {
+            // ignore
+          }
+          this.framesDropped += 1;
+        }
+        this._pendingFrame = frame;
+        if (!this._draining) {
+          this._waitWriterReady();
+        }
+      }
+    }
+
+    _writeOutputFrame(frame) {
+      this._draining = true;
+      this.writer
+        .write(frame)
+        .catch(() => {
+          try {
+            frame.close();
+          } catch {
+            // ignore
+          }
+        })
+        .finally(() => {
+          this._draining = false;
+          this._drainPendingFrame();
+        });
+    }
+
+    _waitWriterReady() {
+      if (!this.writer || this.stopped) return;
+      this._draining = true;
+      Promise.resolve(this.writer.ready)
+        .catch(() => {})
+        .finally(() => {
+          this._draining = false;
+          this._drainPendingFrame();
+        });
+    }
+
+    _drainPendingFrame() {
+      if (this.stopped || !this.writer) {
+        if (this._pendingFrame) {
+          try {
+            this._pendingFrame.close();
+          } catch {
+            // ignore
+          }
+          this._pendingFrame = null;
+        }
+        return;
+      }
+      if (!this._pendingFrame) return;
+      if (this.writer.desiredSize != null && this.writer.desiredSize <= 0) {
+        this._waitWriterReady();
+        return;
+      }
+      const next = this._pendingFrame;
+      this._pendingFrame = null;
+      this._writeOutputFrame(next);
     }
 
     _createTrack(kind) {
@@ -615,96 +977,162 @@
       return null;
     }
 
-    _initDecoder() {
+    _initDecoder(codecId = this.codecId) {
       if (!this.writer) return;
+      const cfg = codecIdToWebCodecsConfig(codecId, this.kind);
       if (this.kind === "video" && typeof VideoDecoder !== "undefined") {
         try {
-          this.decoder = new VideoDecoder({
-            output: (frame) => {
-              if (this.stopped || !this.writer) {
-                frame.close();
-                return;
-              }
-              this.framesDecoded += 1;
-              if (this.firstDecodedAtMs == null) {
-                this.firstDecodedAtMs = performance.now();
-              }
-              this.writer.write(frame).catch(() => {
-                try {
-                  frame.close();
-                } catch {
-                  // ignore
-                }
-              });
-            },
+          const dec = new VideoDecoder({
+            output: (frame) => this._enqueueOutputFrame(frame),
             error: () => {
-              this.seenKeyFrame = false;
+              if (this.decoder === dec) {
+                this._recoverDecoder(this.codecId);
+              }
             },
           });
-          this.decoder.configure({ codec: "vp8" });
+          dec.configure(cfg);
+          this.decoder = dec;
         } catch {
           this.decoder = null;
         }
       } else if (this.kind === "audio" && typeof AudioDecoder !== "undefined") {
         try {
-          this.decoder = new AudioDecoder({
-            output: (audioData) => {
-              if (this.stopped || !this.writer) {
-                audioData.close();
-                return;
+          const dec = new AudioDecoder({
+            output: (audioData) => this._enqueueOutputFrame(audioData),
+            error: () => {
+              if (this.decoder === dec) {
+                this._recoverDecoder(this.codecId);
               }
-              this.writer.write(audioData).catch(() => {
-                try {
-                  audioData.close();
-                } catch {
-                  // ignore
-                }
-              });
             },
-            error: () => {},
           });
-          this.decoder.configure({
-            codec: "opus",
-            sampleRate: 48000,
-            numberOfChannels: 2,
-          });
+          dec.configure(cfg);
+          this.decoder = dec;
         } catch {
           this.decoder = null;
         }
       }
     }
 
-    pushFrame({ keyFrame, timestamp, payload }) {
-      if (this.stopped || !this.decoder || this.decoder.state !== "configured") {
-        return;
+    _recoverDecoder(codecId = this.codecId, nowMs = performance.now()) {
+      if (this.stopped) return false;
+      const oldDecoder = this.decoder;
+      this.decoder = null;
+      this.seenKeyFrame = false;
+      if (codecId && codecId !== CODEC_UNKNOWN) {
+        this.codecId = codecId;
       }
+      if (oldDecoder && oldDecoder.state !== "closed") {
+        try {
+          oldDecoder.close();
+        } catch {
+          // ignore
+        }
+      }
+      this.decoderRecoveries += 1;
+      this._lastRecoverAttemptMs = nowMs;
+      this._initDecoder(this.codecId);
+      this._requestKeyFrame(nowMs);
+      return Boolean(this.decoder && this.decoder.state === "configured");
+    }
+
+    pushFrame({ keyFrame, codecId, timestamp, payload }, nowMs = performance.now()) {
+      if (this.stopped) return false;
+
+      // Dynamically switch decoder configuration when the wire codec_id changes.
+      if (
+        codecId != null &&
+        codecId !== CODEC_UNKNOWN &&
+        codecId !== this.codecId
+      ) {
+        this.codecId = codecId;
+        this.seenKeyFrame = false;
+        if (this.decoder && this.decoder.state === "configured") {
+          try {
+            this.decoder.configure(
+              codecIdToWebCodecsConfig(this.codecId, this.kind)
+            );
+          } catch {
+            this._recoverDecoder(this.codecId, nowMs);
+          }
+        } else {
+          this._recoverDecoder(this.codecId, nowMs);
+        }
+      }
+
+      // Auto-recover if decoder previously errored or entered "closed" state.
+      if (!this.decoder || this.decoder.state !== "configured") {
+        if (!this.decoder && nowMs - this._lastRecoverAttemptMs < 100) {
+          return false;
+        }
+        if (!this._recoverDecoder(this.codecId, nowMs)) {
+          return false;
+        }
+      }
+
       try {
         if (this.kind === "video") {
+          // Drop delta frames when decoder queue backs up past threshold.
+          if (
+            !keyFrame &&
+            typeof this.decoder.decodeQueueSize === "number" &&
+            this.decoder.decodeQueueSize > this.decodeQueueLimit
+          ) {
+            this.framesDropped += 1;
+            this.seenKeyFrame = false;
+            this._requestKeyFrame(nowMs);
+            return false;
+          }
           if (!this.seenKeyFrame) {
-            if (!keyFrame) return;
+            if (!keyFrame) {
+              this._requestKeyFrame(nowMs);
+              return false;
+            }
             this.seenKeyFrame = true;
           }
-          const chunk = new EncodedVideoChunk({
+          const { timestampUs, durationUs } =
+            this.timestampUnwrapper.unwrap(timestamp);
+          const init = {
             type: keyFrame ? "key" : "delta",
-            timestamp: Math.floor((timestamp * 1000) / 90),
+            timestamp: timestampUs,
             data: payload,
-          });
+          };
+          if (durationUs !== undefined) {
+            init.duration = durationUs;
+          }
+          const chunk = new EncodedVideoChunk(init);
           this.decoder.decode(chunk);
+          return true;
         } else {
-          const chunk = new EncodedAudioChunk({
+          const { timestampUs, durationUs } =
+            this.timestampUnwrapper.unwrap(timestamp);
+          const init = {
             type: "key",
-            timestamp: Math.floor((timestamp * 1000) / 48),
+            timestamp: timestampUs,
             data: payload,
-          });
+          };
+          if (durationUs !== undefined) {
+            init.duration = durationUs;
+          }
+          const chunk = new EncodedAudioChunk(init);
           this.decoder.decode(chunk);
+          return true;
         }
       } catch {
-        this.seenKeyFrame = false;
+        this._recoverDecoder(this.codecId, nowMs);
+        return false;
       }
     }
 
     stop() {
       this.stopped = true;
+      if (this._pendingFrame) {
+        try {
+          this._pendingFrame.close();
+        } catch {
+          // ignore
+        }
+        this._pendingFrame = null;
+      }
       try {
         if (this.decoder && this.decoder.state !== "closed") {
           this.decoder.close();
@@ -1158,6 +1586,13 @@
       }
     }
 
+    _handleInboundDcFrame(frame) {
+      const dc = this._channels.get(frame.channelId);
+      if (dc) {
+        dc._onBinaryMessage(frame.payload, frame.binary);
+      }
+    }
+
     _handleBridgeEvent(ev) {
       switch (ev.event) {
         case "icecandidate": {
@@ -1263,7 +1698,17 @@
         case "track": {
           const idx = ev.transceiverIdx;
           const kind = ev.kind || "video";
-          const pipe = new WebCodecsReceiverPipeline(kind);
+          const pipe = new WebCodecsReceiverPipeline(kind, {
+            onRequestKeyFrame: () => {
+              if (!this._closed) {
+                sendControl({
+                  type: "requestKeyFrame",
+                  peerId: this._peerId,
+                  transceiverIdx: idx,
+                });
+              }
+            },
+          });
           this._receiverPipelines.set(idx, pipe);
 
           const streams = [];
@@ -1314,6 +1759,22 @@
         case "keyframerequest": {
           const senderPipe = this._senderPipelines.get(ev.transceiverIdx);
           if (senderPipe) senderPipe.requestKeyFrame();
+          break;
+        }
+        case "bitrateupdate": {
+          const bps = Number(ev.targetBitrateBps);
+          if (Number.isFinite(bps) && bps > 0) {
+            const videoSenders = Array.from(this._senderPipelines.values()).filter(
+              (p) => p.track && p.track.kind === "video"
+            );
+            const perSender =
+              videoSenders.length > 1
+                ? Math.floor(bps / videoSenders.length)
+                : bps;
+            for (const pipe of videoSenders) {
+              pipe.updateTargetBitrate(perSender);
+            }
+          }
           break;
         }
         default:
@@ -1424,8 +1885,51 @@
       bridgePort.start();
       while (prePortQueue.length > 0) {
         const item = prePortQueue.shift();
-        bridgePort.postMessage(item.data);
+        if (item.kind === "binary") {
+          bridgePort.postMessage(item.data, [item.data]);
+        } else {
+          bridgePort.postMessage(item.data);
+        }
       }
     }
   });
+
+  if (typeof globalThis.__RTCI_MAIN_TEST_HOOK__ === "function") {
+    globalThis.__RTCI_MAIN_TEST_HOOK__({
+      MEDIA_MAGIC,
+      MEDIA_HEADER_LEN,
+      MEDIA_KIND_VIDEO,
+      MEDIA_KIND_AUDIO,
+      MEDIA_FLAG_KEYFRAME,
+      DC_MAGIC,
+      DC_HEADER_LEN,
+      DC_FLAG_BINARY,
+      CODEC_UNKNOWN,
+      CODEC_VP8,
+      CODEC_VP9,
+      CODEC_H264,
+      CODEC_AV1,
+      CODEC_OPUS,
+      MIN_VIDEO_BITRATE_BPS,
+      MAX_VIDEO_BITRATE_BPS,
+      codecIdToWebCodecsConfig,
+      encodeMediaPacket,
+      encodeDcPacket,
+      decodeDcPacket,
+      RtpTimestampUnwrapper,
+      WebCodecsSenderPipeline,
+      WebCodecsReceiverPipeline,
+      RtciDataChannel,
+      RtciPeerConnection,
+      getPendingRpcCount: () => pendingRpcs.size,
+      isBridgeMediaCongested: () => bridgeMediaCongested,
+      setBridgePort: (p) => {
+        bridgePort = p;
+        if (bridgePort) {
+          bridgePort.onmessage = handlePortMessage;
+        }
+      },
+      handlePortMessage,
+    });
+  }
 })();

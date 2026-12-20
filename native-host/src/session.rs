@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -23,10 +24,115 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{
-  ClientEnvelope, ClientRequest, MEDIA_FLAG_KEYFRAME, MEDIA_KIND_AUDIO,
-  MEDIA_KIND_VIDEO, MediaFrameHeader, PeerSummary, RpcError, ServerEvent,
-  ServerResponse, decode_media_frame, encode_media_frame,
+  ClientEnvelope, ClientRequest, CodecId, DC_FLAG_BINARY, DC_MAGIC,
+  DataChannelFrameHeader, MEDIA_FLAG_KEYFRAME, MEDIA_KIND_AUDIO,
+  MEDIA_KIND_VIDEO, MEDIA_MAGIC, MediaFrameHeader, PeerSummary, RpcError,
+  ServerEvent, ServerResponse, compute_frame_duration_ms, decode_dc_frame,
+  decode_media_frame, encode_dc_frame, encode_media_frame,
 };
+
+/// Bounded capacity for control / RPC / DataChannel messages per WS session.
+pub const WS_CONTROL_CHANNEL_CAPACITY: usize = 512;
+/// Bounded capacity for droppable media frames per WS session.
+pub const WS_MEDIA_CHANNEL_CAPACITY: usize = 256;
+/// Slots reserved in the media channel for keyframes & audio so delta frames
+/// shed load first under backpressure.
+const WS_MEDIA_DELTA_HEADROOM: usize = 32;
+/// Interval for sampling GCC outgoing bitrate estimates from `peer.stats()`.
+const BWE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Split bounded outbound WebSocket sender: control/RPC/DataChannel messages
+/// use a dedicated bounded queue with priority over droppable media frames.
+#[derive(Clone)]
+pub struct WsSender {
+  control_tx: mpsc::Sender<Message>,
+  media_tx: mpsc::Sender<Message>,
+}
+
+/// Receiver half paired with [`WsSender`].
+pub struct WsReceiver {
+  pub control_rx: mpsc::Receiver<Message>,
+  pub media_rx: mpsc::Receiver<Message>,
+}
+
+/// Creates a bounded priority-separated outbound WebSocket channel pair.
+pub fn ws_channel() -> (WsSender, WsReceiver) {
+  let (control_tx, control_rx) = mpsc::channel(WS_CONTROL_CHANNEL_CAPACITY);
+  let (media_tx, media_rx) = mpsc::channel(WS_MEDIA_CHANNEL_CAPACITY);
+  (
+    WsSender {
+      control_tx,
+      media_tx,
+    },
+    WsReceiver {
+      control_rx,
+      media_rx,
+    },
+  )
+}
+
+impl WsSender {
+  /// Non-blocking control send for synchronous request/cleanup paths.
+  pub fn try_send_control(&self, msg: Message) -> bool {
+    match self.control_tx.try_send(msg) {
+      Ok(()) => true,
+      Err(mpsc::error::TrySendError::Full(_)) => {
+        warn!("WS control outbound queue full; dropping control frame");
+        false
+      }
+      Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+  }
+
+  /// Async backpressured control send for the per-peer event pump.
+  pub async fn send_control(&self, msg: Message) -> bool {
+    self.control_tx.send(msg).await.is_ok()
+  }
+
+  /// Serializes `value` as JSON and enqueues it on the control channel without
+  /// blocking.
+  pub fn try_send_json_control<T: serde::Serialize>(&self, value: &T) {
+    match serde_json::to_string(value) {
+      Ok(text) => {
+        self.try_send_control(Message::Text(text.into()));
+      }
+      Err(e) => {
+        warn!("failed to serialize WS message: {e}");
+      }
+    }
+  }
+
+  /// Serializes `value` as JSON and awaits space in the bounded control queue.
+  pub async fn send_json_control<T: serde::Serialize>(&self, value: &T) {
+    match serde_json::to_string(value) {
+      Ok(text) => {
+        let _ = self.send_control(Message::Text(text.into())).await;
+      }
+      Err(e) => {
+        warn!("failed to serialize WS message: {e}");
+      }
+    }
+  }
+
+  /// Enqueues a binary media frame with bounded drop-on-congestion semantics.
+  /// Droppable delta video frames shed load early once fewer than
+  /// `WS_MEDIA_DELTA_HEADROOM` slots remain so keyframes and audio get through.
+  pub fn try_send_media(&self, msg: Message, is_droppable_delta: bool) -> bool {
+    if is_droppable_delta && self.media_tx.capacity() <= WS_MEDIA_DELTA_HEADROOM
+    {
+      trace!("dropping delta media frame under WS backpressure");
+      return false;
+    }
+    match self.media_tx.try_send(msg) {
+      Ok(()) => true,
+      Err(mpsc::error::TrySendError::Full(_)) => {
+        trace!("WS media outbound queue full; dropping media frame");
+        false
+      }
+      Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+  }
+}
 
 /// Permissive synchronous `NetGate` for the local Chrome bridge.
 #[derive(Debug, Default)]
@@ -72,7 +178,7 @@ impl BridgeState {
     &mut self,
     origin: Option<String>,
     tab_id: Option<u32>,
-    out_tx: mpsc::UnboundedSender<Message>,
+    out_tx: WsSender,
   ) -> (u64, Rc<RefCell<Session>>) {
     let id = self.next_session_id;
     self.next_session_id += 1;
@@ -181,6 +287,7 @@ struct PeerEntry {
   active_channels: HashSet<u32>,
   announced_remote_tracks: HashSet<u32>,
   pending_ops: HashMap<u32, PendingOp>,
+  last_tx_rtp_ts: HashMap<u32, u32>,
 }
 
 impl PeerEntry {
@@ -198,6 +305,7 @@ impl PeerEntry {
       active_channels: HashSet::new(),
       announced_remote_tracks: HashSet::new(),
       pending_ops: HashMap::new(),
+      last_tx_rtp_ts: HashMap::new(),
     }
   }
 }
@@ -207,7 +315,7 @@ pub struct Session {
   pub id: u64,
   pub origin: Option<String>,
   pub tab_id: Option<u32>,
-  out_tx: mpsc::UnboundedSender<Message>,
+  out_tx: WsSender,
   peers: HashMap<u32, Rc<RefCell<PeerEntry>>>,
 }
 
@@ -216,7 +324,7 @@ impl Session {
     id: u64,
     origin: Option<String>,
     tab_id: Option<u32>,
-    out_tx: mpsc::UnboundedSender<Message>,
+    out_tx: WsSender,
   ) -> Self {
     Self {
       id,
@@ -228,14 +336,7 @@ impl Session {
   }
 
   fn send_json<T: serde::Serialize>(&self, value: &T) {
-    match serde_json::to_string(value) {
-      Ok(text) => {
-        let _ = self.out_tx.send(Message::Text(text.into()));
-      }
-      Err(e) => {
-        warn!("failed to serialize WS message: {e}");
-      }
-    }
+    self.out_tx.try_send_json_control(value);
   }
 
   fn get_peer(&self, peer_id: u32) -> Result<Rc<RefCell<PeerEntry>>, RpcError> {
@@ -261,14 +362,26 @@ impl Session {
           pending.req_id,
           RpcError::new("InvalidStateError", "session closed"),
         );
-        send_json_tx(&out_tx, &resp);
+        out_tx.try_send_json_control(&resp);
       }
     }
   }
 
-  /// Handles an incoming binary media frame from Chrome and injects it into
-  /// `rtci_host::Peer`'s sender packetizer.
+  /// Handles an incoming binary WebSocket frame (encoded media or binary
+  /// `RTCDataChannel` payload).
   pub fn handle_binary(&self, data: &[u8]) {
+    match data.first().copied() {
+      Some(MEDIA_MAGIC) => self.handle_media_binary(data),
+      Some(DC_MAGIC) => self.handle_dc_binary(data),
+      _ => {
+        warn!("dropping unrecognized binary WS frame ({} bytes)", data.len());
+      }
+    }
+  }
+
+  /// Injects an incoming binary media frame from Chrome into
+  /// `rtci_host::Peer`'s sender packetizer using real monotonic frame durations.
+  fn handle_media_binary(&self, data: &[u8]) {
     let Some((hdr, payload)) = decode_media_frame(data) else {
       warn!("dropping malformed binary media frame ({} bytes)", data.len());
       return;
@@ -277,12 +390,20 @@ impl Session {
       trace!("ignoring media frame for unknown peerId {}", hdr.peer_id);
       return;
     };
-    let peer = entry.borrow().peer.clone();
-    let duration_ms = match hdr.kind {
-      MEDIA_KIND_AUDIO => 20.0,
-      _ => 33.333,
+    let (peer, has_timestamp, duration_ms) = {
+      let mut e = entry.borrow_mut();
+      let prev_ts = e.last_tx_rtp_ts.get(&hdr.transceiver_idx).copied();
+      let has_ts = prev_ts.is_some() || hdr.timestamp != 0;
+      let dur = if has_ts {
+        let d = compute_frame_duration_ms(hdr.kind, prev_ts, hdr.timestamp);
+        e.last_tx_rtp_ts.insert(hdr.transceiver_idx, hdr.timestamp);
+        d
+      } else {
+        compute_frame_duration_ms(hdr.kind, None, 0)
+      };
+      (e.peer.clone(), has_ts, dur)
     };
-    let res = if hdr.timestamp != 0 {
+    let res = if has_timestamp {
       peer.write_frame_at(hdr.transceiver_idx, payload, duration_ms, hdr.timestamp)
     } else {
       peer.write_frame(hdr.transceiver_idx, payload, duration_ms)
@@ -292,6 +413,29 @@ impl Session {
         peer_id = hdr.peer_id,
         transceiver = hdr.transceiver_idx,
         "write_frame error: {e}"
+      );
+    }
+  }
+
+  /// Handles a zero-base64 fire-and-forget binary `RTCDataChannel` frame.
+  fn handle_dc_binary(&self, data: &[u8]) {
+    let Some((hdr, payload)) = decode_dc_frame(data) else {
+      warn!(
+        "dropping malformed binary DataChannel frame ({} bytes)",
+        data.len()
+      );
+      return;
+    };
+    let Some(entry) = self.peers.get(&hdr.peer_id) else {
+      trace!("ignoring DC frame for unknown peerId {}", hdr.peer_id);
+      return;
+    };
+    let peer = entry.borrow().peer.clone();
+    if let Err(e) = peer.send(hdr.channel_id, !hdr.is_binary(), payload) {
+      debug!(
+        peer_id = hdr.peer_id,
+        channel_id = hdr.channel_id,
+        "binary DC send error: {e}"
       );
     }
   }
@@ -530,7 +674,16 @@ pub fn handle_request(
         let buffered = peer.send(channel_id, !binary, &payload)?;
         Ok(json!({ "bufferedAmount": buffered }))
       })();
-      send_rpc_result(&session.borrow(), req_id, result);
+      if req_id.is_some() {
+        send_rpc_result(&session.borrow(), req_id, result);
+      } else if let Err(e) = result {
+        debug!(
+          peer_id,
+          channel_id,
+          "fire-and-forget sendDataChannel error: {}",
+          e.message
+        );
+      }
     }
     ClientRequest::CloseDataChannel {
       peer_id,
@@ -606,6 +759,27 @@ pub fn handle_request(
       })();
       send_rpc_result(&session.borrow(), req_id, result);
     }
+    ClientRequest::RequestKeyFrame {
+      peer_id,
+      transceiver_idx,
+    } => {
+      let result = (|| -> Result<Value, RpcError> {
+        let entry = session.borrow().get_peer(peer_id)?;
+        let peer = entry.borrow().peer.clone();
+        let sent = peer.request_key_frame(transceiver_idx)?;
+        Ok(json!({ "sent": sent }))
+      })();
+      if req_id.is_some() {
+        send_rpc_result(&session.borrow(), req_id, result);
+      } else if let Err(e) = result {
+        debug!(
+          peer_id,
+          transceiver_idx,
+          "requestKeyFrame error: {}",
+          e.message
+        );
+      }
+    }
     ClientRequest::GetStats { peer_id } => {
       let result = (|| -> Result<Value, RpcError> {
         let entry = session.borrow().get_peer(peer_id)?;
@@ -635,48 +809,152 @@ fn send_rpc_result(
   }
 }
 
-fn send_json_tx<T: serde::Serialize>(
-  tx: &mpsc::UnboundedSender<Message>,
-  value: &T,
-) {
-  if let Ok(text) = serde_json::to_string(value) {
-    let _ = tx.send(Message::Text(text.into()));
+/// Extracts the live GCC outgoing bitrate estimate (in bits/sec) from an
+/// `RTCStatsReport` JSON slice, preferring the selected/succeeded
+/// `candidate-pair`'s `availableOutgoingBitrate` and falling back to an
+/// `outbound-rtp` stream's `targetBitrate`.
+pub fn extract_outgoing_bitrate_bps(stats: &[Value]) -> Option<u64> {
+  let mut selected_pair_bps: Option<u64> = None;
+  let mut fallback_pair_bps: Option<u64> = None;
+  let mut video_target_bps: Option<u64> = None;
+  let mut any_target_bps: Option<u64> = None;
+
+  for entry in stats {
+    let Some(ty) = entry.get("type").and_then(Value::as_str) else {
+      continue;
+    };
+    match ty {
+      "candidate-pair" => {
+        if let Some(bps) = positive_u64(entry.get("availableOutgoingBitrate")) {
+          let is_selected = entry
+            .get("selected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || entry
+              .get("nominated")
+              .and_then(Value::as_bool)
+              .unwrap_or(false)
+            || entry.get("state").and_then(Value::as_str) == Some("succeeded");
+          if is_selected {
+            selected_pair_bps = Some(bps);
+          } else if fallback_pair_bps.is_none() {
+            fallback_pair_bps = Some(bps);
+          }
+        }
+      }
+      "outbound-rtp" => {
+        if let Some(bps) = positive_u64(entry.get("targetBitrate")) {
+          if entry.get("kind").and_then(Value::as_str) == Some("video") {
+            video_target_bps = Some(bps);
+          } else if any_target_bps.is_none() {
+            any_target_bps = Some(bps);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+
+  selected_pair_bps
+    .or(video_target_bps)
+    .or(fallback_pair_bps)
+    .or(any_target_bps)
+}
+
+fn positive_u64(val: Option<&Value>) -> Option<u64> {
+  let f = val?.as_f64()?;
+  if f.is_finite() && f >= 1.0 {
+    Some(f.round() as u64)
+  } else {
+    None
   }
 }
 
-/// Pumps `rtci_host::JsEvent` batches from `peer` to the WebSocket writer channel.
+/// Returns true when the outgoing bitrate estimate changed by >= 10% (or is
+/// the initial estimate).
+pub fn should_emit_bitrate_update(
+  last_bps: Option<u64>,
+  current_bps: u64,
+) -> bool {
+  if current_bps == 0 {
+    return false;
+  }
+  let Some(last) = last_bps else {
+    return true;
+  };
+  if last == 0 {
+    return true;
+  }
+  current_bps.abs_diff(last).saturating_mul(10) >= last
+}
+
+/// Pumps `rtci_host::JsEvent` batches from `peer` to the WebSocket writer
+/// channel and periodically forwards live GCC outgoing bitrate estimates.
 fn spawn_peer_event_pump(
   peer_id: u32,
   peer: Rc<Peer>,
   entry: Rc<RefCell<PeerEntry>>,
-  out_tx: mpsc::UnboundedSender<Message>,
+  out_tx: WsSender,
 ) {
   tokio::task::spawn_local(async move {
-    while let Some(batch) = peer.next_events().await {
-      for event in batch {
-        dispatch_js_event(peer_id, &peer, &entry, &out_tx, event);
+    let mut bwe_tick = tokio::time::interval(BWE_POLL_INTERVAL);
+    bwe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate zero-delay first tick before ICE connects.
+    bwe_tick.tick().await;
+    let mut last_bitrate_bps: Option<u64> = None;
+
+    loop {
+      tokio::select! {
+        batch = peer.next_events() => {
+          let Some(batch) = batch else {
+            break;
+          };
+          for event in batch {
+            dispatch_js_event(peer_id, &peer, &entry, &out_tx, event).await;
+          }
+        }
+        _ = bwe_tick.tick() => {
+          if peer.is_closed() {
+            break;
+          }
+          let is_connected = entry.borrow().connection_state == "connected";
+          if !is_connected {
+            continue;
+          }
+          if let Ok(stats) = peer.stats(None)
+            && let Some(bps) = extract_outgoing_bitrate_bps(&stats)
+            && should_emit_bitrate_update(last_bitrate_bps, bps)
+          {
+            last_bitrate_bps = Some(bps);
+            out_tx
+              .send_json_control(&ServerEvent::new(
+                peer_id,
+                "bitrateupdate",
+                json!({ "targetBitrateBps": bps }),
+              ))
+              .await;
+          }
+        }
       }
     }
+
     // Fail any remaining pending ops if the peer closed before emitting opdone.
     let leftover: Vec<PendingOp> =
       entry.borrow_mut().pending_ops.drain().map(|(_, p)| p).collect();
     for pending in leftover {
-      send_json_tx(
-        &out_tx,
-        &ServerResponse::err(
-          pending.req_id,
-          RpcError::new("InvalidStateError", "RTCPeerConnection is closed"),
-        ),
-      );
+      out_tx.try_send_json_control(&ServerResponse::err(
+        pending.req_id,
+        RpcError::new("InvalidStateError", "RTCPeerConnection is closed"),
+      ));
     }
   });
 }
 
-fn dispatch_js_event(
+async fn dispatch_js_event(
   peer_id: u32,
   peer: &Rc<Peer>,
   entry: &Rc<RefCell<PeerEntry>>,
-  out_tx: &mpsc::UnboundedSender<Message>,
+  out_tx: &WsSender,
   event: JsEvent,
 ) {
   match event {
@@ -687,9 +965,8 @@ fn dispatch_js_event(
       username_fragment,
       url,
     } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "icecandidate",
           json!({
@@ -699,8 +976,8 @@ fn dispatch_js_event(
             "usernameFragment": username_fragment,
             "url": url,
           }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::IceCandidateError {
       address,
@@ -709,9 +986,8 @@ fn dispatch_js_event(
       error_code,
       error_text,
     } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "icecandidateerror",
           json!({
@@ -721,68 +997,77 @@ fn dispatch_js_event(
             "errorCode": error_code,
             "errorText": error_text,
           }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::SignalingState { state } => {
       entry.borrow_mut().signaling_state = state.clone();
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(peer_id, "signalingstatechange", json!({ "state": state })),
-      );
+      out_tx
+        .send_json_control(&ServerEvent::new(
+          peer_id,
+          "signalingstatechange",
+          json!({ "state": state }),
+        ))
+        .await;
     }
     JsEvent::IceGatheringState { state } => {
       entry.borrow_mut().ice_gathering_state = state.clone();
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "icegatheringstatechange",
           json!({ "state": state }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::IceConnectionState { state } => {
       entry.borrow_mut().ice_connection_state = state.clone();
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "iceconnectionstatechange",
           json!({ "state": state }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::ConnectionState { state } => {
       entry.borrow_mut().connection_state = state.clone();
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "connectionstatechange",
           json!({ "state": state }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::DtlsState { state } => {
       entry.borrow_mut().dtls_state = state.clone();
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(peer_id, "dtlsstatechange", json!({ "state": state })),
-      );
+      out_tx
+        .send_json_control(&ServerEvent::new(
+          peer_id,
+          "dtlsstatechange",
+          json!({ "state": state }),
+        ))
+        .await;
     }
     JsEvent::SctpState { state } => {
       entry.borrow_mut().sctp_state = state.to_string();
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(peer_id, "sctpstatechange", json!({ "state": state })),
-      );
+      out_tx
+        .send_json_control(&ServerEvent::new(
+          peer_id,
+          "sctpstatechange",
+          json!({ "state": state }),
+        ))
+        .await;
     }
     JsEvent::NegotiationNeeded => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(peer_id, "negotiationneeded", json!({})),
-      );
+      out_tx
+        .send_json_control(&ServerEvent::new(
+          peer_id,
+          "negotiationneeded",
+          json!({}),
+        ))
+        .await;
     }
     JsEvent::DataChannelOpen {
       channel,
@@ -810,9 +1095,8 @@ fn dispatch_js_event(
       } else {
         "datachannel"
       };
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           event_name,
           json!({
@@ -826,29 +1110,27 @@ fn dispatch_js_event(
             "negotiated": negotiated,
             "priority": priority,
           }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::DataChannelClosing { channel } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "datachannelclosing",
           json!({ "channelId": channel }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::DataChannelClose { channel } => {
       entry.borrow_mut().active_channels.remove(&channel);
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "datachannelclose",
           json!({ "channelId": channel }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::DataChannelError {
       channel,
@@ -858,9 +1140,8 @@ fn dispatch_js_event(
       label,
       id,
     } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "datachannelerror",
           json!({
@@ -871,18 +1152,17 @@ fn dispatch_js_event(
             "label": label,
             "id": id,
           }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::DataChannelSent { channel, bytes } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "datachannelsent",
           json!({ "channelId": channel, "bytes": bytes }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::DataChannelMessage {
       channel,
@@ -890,23 +1170,31 @@ fn dispatch_js_event(
       data,
     } => {
       let bytes = data.as_bytes();
-      let payload = if text {
-        String::from_utf8_lossy(bytes).into_owned()
+      if text {
+        let payload = String::from_utf8_lossy(bytes).into_owned();
+        out_tx
+          .send_json_control(&ServerEvent::new(
+            peer_id,
+            "datachannelmessage",
+            json!({
+              "channelId": channel,
+              "binary": false,
+              "data": payload,
+            }),
+          ))
+          .await;
       } else {
-        BASE64.encode(bytes)
-      };
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
-          peer_id,
-          "datachannelmessage",
-          json!({
-            "channelId": channel,
-            "binary": !text,
-            "data": payload,
-          }),
-        ),
-      );
+        // Zero-base64 binary WS framing on the reliable control channel.
+        let frame = encode_dc_frame(
+          DataChannelFrameHeader {
+            flags: DC_FLAG_BINARY,
+            peer_id,
+            channel_id: channel,
+          },
+          bytes,
+        );
+        let _ = out_tx.send_control(Message::Binary(frame.into())).await;
+      }
     }
     JsEvent::MediaFrame {
       transceiver,
@@ -922,17 +1210,20 @@ fn dispatch_js_event(
         MEDIA_KIND_VIDEO
       };
       let flags = if key_frame { MEDIA_FLAG_KEYFRAME } else { 0 };
+      let codec_id = CodecId::from_mime_type(&mime_type);
       let frame = encode_media_frame(
         MediaFrameHeader {
           kind,
           flags,
+          codec_id,
           peer_id,
           transceiver_idx: transceiver,
           timestamp: rtp_timestamp,
         },
         data.as_bytes(),
       );
-      let _ = out_tx.send(Message::Binary(frame.into()));
+      let is_droppable_delta = kind == MEDIA_KIND_VIDEO && !key_frame;
+      out_tx.try_send_media(Message::Binary(frame.into()), is_droppable_delta);
     }
     JsEvent::EncodedFrame {
       transceiver,
@@ -947,59 +1238,58 @@ fn dispatch_js_event(
         MEDIA_KIND_VIDEO
       };
       let flags = if key_frame { MEDIA_FLAG_KEYFRAME } else { 0 };
+      let codec_id = CodecId::from_mime_type(&info.mime_type);
       let frame = encode_media_frame(
         MediaFrameHeader {
           kind,
           flags,
+          codec_id,
           peer_id,
           transceiver_idx: transceiver,
           timestamp: info.rtp_timestamp,
         },
         data.as_bytes(),
       );
-      let _ = out_tx.send(Message::Binary(frame.into()));
+      let is_droppable_delta = kind == MEDIA_KIND_VIDEO && !key_frame;
+      out_tx.try_send_media(Message::Binary(frame.into()), is_droppable_delta);
     }
     JsEvent::KeyFrameRequest { transceiver } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "keyframerequest",
           json!({ "transceiverIdx": transceiver }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::TrackMute { transceiver } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "trackmute",
           json!({ "transceiverIdx": transceiver }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::TrackUnmute {
       transceiver,
       generation,
     } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "trackunmute",
           json!({ "transceiverIdx": transceiver, "generation": generation }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::TrackResize {
       transceiver,
       width,
       height,
     } => {
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "trackresize",
           json!({
@@ -1007,8 +1297,8 @@ fn dispatch_js_event(
             "width": width,
             "height": height,
           }),
-        ),
-      );
+        ))
+        .await;
     }
     JsEvent::Rtp { .. } => {}
     JsEvent::OpDone { op, error } => {
@@ -1018,45 +1308,50 @@ fn dispatch_js_event(
           "message": e.message(),
         })
       });
-      send_json_tx(
-        out_tx,
-        &ServerEvent::new(
+      out_tx
+        .send_json_control(&ServerEvent::new(
           peer_id,
           "opdone",
           json!({
             "op": op,
             "error": err_json,
           }),
-        ),
-      );
+        ))
+        .await;
 
       let pending = entry.borrow_mut().pending_ops.remove(&op);
       if let Some(pending) = pending {
         match error {
           Some(err) => {
-            send_json_tx(out_tx, &ServerResponse::err(pending.req_id, err.into()));
+            out_tx
+              .send_json_control(&ServerResponse::err(
+                pending.req_id,
+                err.into(),
+              ))
+              .await;
           }
           None => {
             if matches!(pending.kind, PendingOpKind::SetRemoteDescription) {
-              emit_new_remote_tracks(peer_id, peer, entry, out_tx);
+              emit_new_remote_tracks(peer_id, peer, entry, out_tx).await;
               let descriptions = peer.descriptions();
               let transceivers = peer.transceivers().unwrap_or_default();
-              send_json_tx(
-                out_tx,
-                &ServerResponse::ok(
+              out_tx
+                .send_json_control(&ServerResponse::ok(
                   pending.req_id,
                   json!({
                     "ok": true,
                     "descriptions": descriptions,
                     "transceivers": transceivers,
                   }),
-                ),
-              );
+                ))
+                .await;
             } else {
-              send_json_tx(
-                out_tx,
-                &ServerResponse::ok(pending.req_id, json!({ "ok": true })),
-              );
+              out_tx
+                .send_json_control(&ServerResponse::ok(
+                  pending.req_id,
+                  json!({ "ok": true }),
+                ))
+                .await;
             }
           }
         }
@@ -1068,11 +1363,11 @@ fn dispatch_js_event(
 /// Checks `peer.transceivers()` after `setRemoteDescription` completes and
 /// emits `track` events + enables `set_receiver_read_frames` for any newly
 /// discovered remote receiving tracks.
-fn emit_new_remote_tracks(
+async fn emit_new_remote_tracks(
   peer_id: u32,
   peer: &Rc<Peer>,
   entry: &Rc<RefCell<PeerEntry>>,
-  out_tx: &mpsc::UnboundedSender<Message>,
+  out_tx: &WsSender,
 ) {
   let Ok(transceivers) = peer.transceivers() else {
     return;
@@ -1095,9 +1390,8 @@ fn emit_new_remote_tracks(
       continue;
     }
     let _ = peer.set_receiver_read_frames(t.key, true);
-    send_json_tx(
-      out_tx,
-      &ServerEvent::new(
+    out_tx
+      .send_json_control(&ServerEvent::new(
         peer_id,
         "track",
         json!({
@@ -1106,7 +1400,65 @@ fn emit_new_remote_tracks(
           "mid": t.mid,
           "streamIds": remote.streams,
         }),
-      ),
-    );
+      ))
+      .await;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn extract_outgoing_bitrate_prefers_selected_candidate_pair() {
+    let stats = vec![
+      json!({ "type": "candidate-pair", "state": "waiting", "availableOutgoingBitrate": 100_000.0 }),
+      json!({ "type": "candidate-pair", "state": "succeeded", "nominated": true, "availableOutgoingBitrate": 1_250_000.0 }),
+      json!({ "type": "outbound-rtp", "kind": "video", "targetBitrate": 900_000.0 }),
+    ];
+    assert_eq!(extract_outgoing_bitrate_bps(&stats), Some(1_250_000));
+
+    let fallback = vec![
+      json!({ "type": "outbound-rtp", "kind": "video", "targetBitrate": 650_000.0 }),
+    ];
+    assert_eq!(extract_outgoing_bitrate_bps(&fallback), Some(650_000));
+
+    let none = vec![
+      json!({ "type": "outbound-rtp", "kind": "video", "targetBitrate": 0.0 }),
+    ];
+    assert_eq!(extract_outgoing_bitrate_bps(&none), None);
+  }
+
+  #[test]
+  fn bitrate_update_hysteresis_10_percent() {
+    assert!(!should_emit_bitrate_update(None, 0));
+    assert!(should_emit_bitrate_update(None, 800_000));
+    // < 10% change suppressed
+    assert!(!should_emit_bitrate_update(Some(1_000_000), 1_050_000));
+    assert!(!should_emit_bitrate_update(Some(1_000_000), 920_000));
+    // >= 10% change emitted
+    assert!(should_emit_bitrate_update(Some(1_000_000), 1_100_000));
+    assert!(should_emit_bitrate_update(Some(1_000_000), 900_000));
+  }
+
+  #[test]
+  fn ws_sender_drops_deltas_under_backpressure_and_preserves_control() {
+    let (tx, mut rx) = ws_channel();
+    // Fill media channel up to delta headroom threshold
+    let delta_limit = WS_MEDIA_CHANNEL_CAPACITY - WS_MEDIA_DELTA_HEADROOM;
+    for i in 0..delta_limit {
+      assert!(
+        tx.try_send_media(Message::Binary(vec![i as u8].into()), true),
+        "slot {i} should succeed"
+      );
+    }
+    // Next delta frame is dropped early
+    assert!(!tx.try_send_media(Message::Binary(vec![0xFF].into()), true));
+    // Keyframes still fit in the reserved headroom
+    assert!(tx.try_send_media(Message::Binary(vec![0xAA].into()), false));
+    // Control channel is completely unaffected
+    assert!(tx.try_send_control(Message::Text("{\"ok\":true}".into())));
+    assert!(rx.control_rx.try_recv().is_ok());
+    assert!(rx.media_rx.try_recv().is_ok());
   }
 }
